@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=cc849f4ba5">
+<link rel="stylesheet" href="style.css?v=536a5a29f7">
 <script>
   // Before first paint, so a forced theme never flashes the other one.
   try {
@@ -253,15 +253,17 @@
   <form class="auth-card" onsubmit="signIn(event)" novalidate>
     <img class="auth-ico" src="icons/icon-192.png" alt="">
     <h1 id="auth-h">סווינג פלוס</h1>
-    <p class="hint">כניסה עם המייל והסיסמה שקיבלת ממנהל האפליקציה.</p>
+    <p class="hint" id="authHint">כניסה עם המייל והסיסמה שלך.</p>
     <label class="fld"><span>מייל</span>
       <input id="authEmail" type="email" autocomplete="username" inputmode="email" autocapitalize="off"
              autocorrect="off" spellcheck="false" dir="ltr" enterkeyhint="next"></label>
     <label class="fld"><span>סיסמה</span>
       <input id="authPw" type="password" autocomplete="current-password" dir="ltr" enterkeyhint="go"></label>
+    <p class="hint auth-pw-hint" id="authPwHint" hidden>לפחות 8 תווים.</p>
     <div class="fld-err" id="authErr" role="alert"></div>
     <button class="btn" id="authBtn" type="submit">כניסה</button>
-    <p class="hint auth-foot">שכחת סיסמה? מנהל האפליקציה יכול לאפס אותה.</p>
+    <button class="btn text auth-switch" id="authSwitch" type="button" onclick="authMode()">אין לך חשבון? יצירת חשבון</button>
+    <p class="hint auth-foot" id="authFoot">שכחת סיסמה? מנהל האפליקציה יכול לאפס אותה.</p>
   </form>
 </div>
 
@@ -276,6 +278,6 @@
 
 <script src="vendor/lightweight-charts-4.2.3.js"></script>
 <script src="vendor/supabase-js-2.120.0.js"></script>
-<script src="app.js?v=2e15336e5f"></script>
+<script src="app.js?v=0dc3d73d0c"></script>
 </body>
 </html>

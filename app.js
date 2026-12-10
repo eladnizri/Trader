@@ -2892,6 +2892,11 @@ function authError(e) {
   if (code === 'weak_password') return 'הסיסמה חלשה מדי. בחר לפחות 8 תווים.';
   if (code === 'same_password') return 'זו הסיסמה הנוכחית. בחר סיסמה אחרת.';
   if (code === 'reauthentication_needed') return 'צריך להתנתק ולהתחבר מחדש לפני שינוי הסיסמה.';
+  if (code === 'user_already_exists' || code === 'email_exists') return 'כבר יש חשבון עם המייל הזה. עבור לכניסה.';
+  if (code === 'email_address_invalid' || code === 'validation_failed') return 'כתובת המייל לא תקינה.';
+  if (code === 'signup_disabled') return 'יצירת חשבונות חדשים סגורה כרגע. פנה למנהל האפליקציה.';
+  if (code === 'unexpected_failure' || /database error saving new user/i.test((e && e.message) || ''))
+    return 'האפליקציה מלאה: הגיעה למספר החשבונות המקסימלי. פנה למנהל האפליקציה.';
   return 'משהו השתבש. נסה שוב.';
 }
 
@@ -2901,21 +2906,47 @@ function showAuth() {
   paintSync();
 }
 
+/* The sign-in form doubles as sign-up: anyone with the link can make an
+   account and is in at once (no confirmation email). A database trigger caps
+   the number of accounts (supabase/migrations/*_user_limit.sql). */
+let SIGNUP = false;
+function authMode(signup = !SIGNUP) {
+  SIGNUP = signup;
+  $('#authHint').textContent = SIGNUP ? 'יצירת חשבון חדש: מייל וסיסמה לבחירתך.' : 'כניסה עם המייל והסיסמה שלך.';
+  $('#authBtn').textContent = SIGNUP ? 'יצירת חשבון' : 'כניסה';
+  $('#authSwitch').textContent = SIGNUP ? 'כבר יש לך חשבון? כניסה' : 'אין לך חשבון? יצירת חשבון';
+  $('#authPw').setAttribute('autocomplete', SIGNUP ? 'new-password' : 'current-password');
+  $('#authPwHint').hidden = !SIGNUP;
+  $('#authFoot').hidden = SIGNUP;
+  $('#authErr').textContent = '';
+}
+
 async function signIn(e) {
   e.preventDefault();
   const btn = $('#authBtn'), err = $('#authErr');
   const email = $('#authEmail').value.trim(), password = $('#authPw').value;
   if (!email || !password) { err.textContent = 'מלא מייל וסיסמה.'; return; }
+  if (SIGNUP && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { err.textContent = 'כתובת המייל לא תקינה.'; return; }
+  if (SIGNUP && password.length < 8) { err.textContent = 'הסיסמה קצרה מדי. לפחות 8 תווים.'; return; }
   if (!sbClient()) { err.textContent = 'האפליקציה לא נטענה עד הסוף. רענן את הדף.'; return; }
   if (busy(btn, 1500)) return;
   err.textContent = '';
-  btn.textContent = 'נכנס…';
+  const label = btn.textContent;
+  btn.textContent = SIGNUP ? 'יוצר חשבון…' : 'נכנס…';
   let res;
-  try { res = await SB.auth.signInWithPassword({ email, password }); }
-  catch (x) { res = { error: x }; }
-  btn.textContent = 'כניסה';
+  try {
+    res = SIGNUP ? await SB.auth.signUp({ email, password })
+                 : await SB.auth.signInWithPassword({ email, password });
+  } catch (x) { res = { error: x }; }
+  btn.textContent = label;
   if (res.error) { err.textContent = authError(res.error); haptic(20); return; }
+  if (!res.data.session) {
+    // The project still asks for email confirmation (Authentication settings).
+    err.textContent = 'החשבון נוצר אבל מחכה לאישור במייל. פנה למנהל האפליקציה.';
+    return;
+  }
   $('#authPw').value = '';
+  if (SIGNUP) { authMode(false); toast('ברוך הבא! החשבון נוצר'); }
   onSignedIn(res.data.user);
 }
 

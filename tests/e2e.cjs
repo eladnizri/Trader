@@ -10,6 +10,8 @@
  *
  * What it checks:
  *   1. The sign-in screen: shown when signed out, errors in plain Hebrew.
+ *      Creating an account from the link signs straight in; the test then
+ *      deletes that account through the app.
  *   2. Every screen, on a phone (402x874) and a computer (1440x900), light
  *      and dark, with and without market data: no console errors.
  *   3. Two devices of one person stay in sync, including edits made on both
@@ -190,6 +192,53 @@ async function signInScreen(browser, base) {
   ok(true, 'wrong password: "המייל או הסיסמה לא נכונים"');
   await shot(page, 'signin-error');
   noErrors(errs, 'sign-in screen');
+  await ctx.close();
+}
+
+/* Open sign-up: a new account is in at once, and a taken email is refused.
+   Skipped while the project still asks for email confirmation. */
+async function signUpFlow(browser, base) {
+  const ctx = await browser.newContext({ viewport: PHONE, locale: 'he-IL' });
+  const page = await ctx.newPage();
+  const errs = watchErrors(page, { allow400: true });
+  await page.goto(base);
+  await page.waitForSelector('#auth', { state: 'visible' });
+  const st = await page.evaluate(() => fetch(SB_URL + '/auth/v1/settings', { headers: { apikey: SB_KEY } }).then(r => r.json()));
+  if (st.disable_signup || !st.mailer_autoconfirm) {
+    console.log(`  - sign-up: skipped (project settings: sign-up ${st.disable_signup ? 'off' : 'on'}, ` +
+                `confirm email ${st.mailer_autoconfirm ? 'off' : 'on'})`);
+    await ctx.close();
+    return;
+  }
+  await page.click('#authSwitch');
+  ok(await page.textContent('#authBtn') === 'יצירת חשבון', 'the form switches to "create account"');
+  await shot(page, 'signup');
+
+  // A taken email.
+  await page.fill('#authEmail', USERS.a.email);
+  await page.fill('#authPw', 'some-long-password');
+  await page.click('#authBtn');
+  await page.waitForFunction(() => /כבר יש חשבון/.test(document.querySelector('#authErr').textContent), null, { timeout: 15000 });
+  ok(true, 'an email that already has an account: "כבר יש חשבון"');
+
+  // A new one: straight in.
+  const email = `swingplus-signup-${Date.now()}@example.com`;
+  await page.waitForTimeout(1600);
+  await page.fill('#authEmail', email);
+  await page.fill('#authPw', 'pw-' + Math.random().toString(36).slice(2) + '-x');
+  await page.click('#authBtn');
+  await page.waitForFunction(() => !document.documentElement.classList.contains('signed-out'), null, { timeout: 15000 });
+  await synced(page);
+  ok(true, 'a new account is signed in at once, with no confirmation email');
+  await tab(page, 'settings');
+  ok((await page.textContent('#acctBox')).includes(email), 'settings shows the new account');
+
+  // And gone again, through the app.
+  await page.click('#acctBox button.danger');
+  await Promise.all([page.waitForEvent('load', { timeout: 20000 }), page.click('#acctBox button.confirm')]);
+  await page.waitForSelector('#auth', { state: 'visible' });
+  ok(true, 'the new account deleted itself through settings');
+  noErrors(errs, 'sign-up');
   await ctx.close();
 }
 
@@ -448,6 +497,7 @@ async function updateFlow(browser, base, storageState) {
   const browser = await chromium.launch();
   try {
     console.log('Sign-in screen'); await signInScreen(browser, base);
+    await signUpFlow(browser, base);
 
     // One sign-in for the screens, side-by-side and update checks: the auth
     // server limits how often one address may sign in.

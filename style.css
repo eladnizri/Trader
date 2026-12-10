@@ -1213,6 +1213,8 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .auth .hint { text-align: center; margin: 0; }
 .auth .fld-err { margin: 0; text-align: center; }
 .auth .btn { width: 100%; }
+.auth .btn.text { align-self: center; width: auto; }
+.auth .auth-pw-hint { margin-top: -8px; text-align: start; }
 .auth input { font-size: 16px; }   /* below 16px iOS zooms the page on focus */
 
 .acct-state { font-weight: 600; color: var(--ink); margin-bottom: 4px; }
