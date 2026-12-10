@@ -3,6 +3,7 @@
 הגרסה הרב-משתמשית של אפליקציית הסווינג: בניית סטאפים על הגרף, מעקב אחרי עסקאות פתוחות ותחקור.
 כל משתמש נכנס לחשבון משלו ומחבר מפתח נתוני שוק משלו.
 
+- **למנהל:** `ADMIN.md` (משתמשים, לוגים, מפתחות VAPID, השהיה, עלויות וסיכונים ידועים). **למשתמש חדש:** `USER_GUIDE.md`.
 - PWA בלי build: `index.html`, `style.css`, `app.js`, `sw.js`, `manifest.json`.
 - אחרי כל שינוי ב-frontend: `python3 scripts/stamp_assets.py` (מעדכן את `?v=`, את `version.json` ואת `VERSION` ב-`sw.js`).
 - בדיקות: `node tests/e2e.cjs --users <קובץ משתמשי בדיקה> [--old <עותק של האפליקציה האישית>] [--shots <תיקייה>] [--delete-b] [--live]`.
