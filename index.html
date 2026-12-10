@@ -280,6 +280,8 @@
 
 <script src="vendor/lightweight-charts-4.2.3.js"></script>
 <script src="vendor/supabase-js-2.120.0.js"></script>
-<script src="app.js?v=09a664c6f1"></script>
+<!-- The shared trading logic is a module; app.js is deferred so it runs after it. -->
+<script type="module" src="shared/logic.js?v=175921b5cb"></script>
+<script defer src="app.js?v=332f98f975"></script>
 </body>
 </html>

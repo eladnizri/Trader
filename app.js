@@ -346,15 +346,7 @@ const IDB = (() => {
 /* The newest session whose daily bar is final: today from 16:20 New York
    time on a weekday, else the weekday before. A holiday asks once and is
    then marked as checked. */
-function lastSession(now = Date.now()) {
-  const et = etParts(now);
-  let d = new Date(et.day + 'T12:00:00Z');
-  const wd = d.getUTCDay();
-  if (!(wd >= 1 && wd <= 5 && et.min >= 980)) {
-    do { d = new Date(d.getTime() - 864e5); } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
-  }
-  return d.toISOString().slice(0, 10);
-}
+function lastSession(now = Date.now()) { return SL.lastSession(now); }
 
 async function tdCandles(sym) {
   const cached = await IDB.get(sym);
@@ -760,15 +752,7 @@ function loadCandles(sym, force) {
   return CANDLE_REQ[sym];
 }
 
-const ET = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-});
-function etParts(ts) {
-  const p = {};
-  ET.formatToParts(new Date(ts)).forEach(x => { p[x.type] = x.value; });
-  return { day: p.year + '-' + p.month + '-' + p.day, min: +p.hour * 60 + +p.minute };
-}
+function etParts(ts) { return SL.etParts(ts); }
 
 /* The daily bars plus today's bar, built from live prices until the real
    one arrives after the close. */
@@ -831,34 +815,11 @@ function smaLast(bars, n) {
   for (let i = bars.length - n; i < bars.length; i++) s += bars[i].close;
   return s / n;
 }
-function atr(bars, n = 14) {
-  if (bars.length < 2) return null;
-  let s = 0, c = 0;
-  for (let i = Math.max(1, bars.length - n); i < bars.length; i++) {
-    const b = bars[i], pc = bars[i - 1].close;
-    s += Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc));
-    c++;
-  }
-  return c ? s / c : null;
-}
+/* The indicators, trailing stops and earnings advice live in shared/logic.js,
+   which the alert server runs too (window.SL). */
+function atr(bars, n = 14) { return SL.atr(bars, n); }
 
-/* Swing highs and lows: a bar whose high (low) beats the k bars on each
-   side. The last k bars cannot qualify yet - their right side is unknown. */
-function pivots(bars, k, from = 0) {
-  const hi = [], lo = [];
-  for (let i = Math.max(from, k); i < bars.length - k; i++) {
-    let h = true, l = true;
-    for (let j = i - k; j <= i + k && (h || l); j++) {
-      if (j === i) continue;
-      const b = bars[j];
-      if (j < i ? b.high > bars[i].high : b.high >= bars[i].high) h = false;
-      if (j < i ? b.low < bars[i].low : b.low <= bars[i].low) l = false;
-    }
-    if (h) hi.push({ i, p: bars[i].high });
-    if (l) lo.push({ i, p: bars[i].low });
-  }
-  return { hi, lo };
-}
+function pivots(bars, k, from = 0) { return SL.pivots(bars, k, from); }
 
 /* Support and resistance: swing points of the last ~9 months, merged when
    within 1.2% of each other. A level touched more than once is "strong". */
@@ -876,10 +837,7 @@ function srLevels(bars, ref) {
   return above.concat(below);
 }
 
-function firstIdx(bars, day) {
-  for (let i = 0; i < bars.length; i++) if (bars[i].time >= day) return i;
-  return -1;
-}
+function firstIdx(bars, day) { return SL.firstIdx(bars, day); }
 function lastIdx(bars, day) {
   for (let i = bars.length - 1; i >= 0; i--) if (bars[i].time <= day) return i;
   return -1;
@@ -2679,47 +2637,11 @@ function deleteTrade(id) {
   toast('העסקה נמחקה');
 }
 
-/* Trailing stop suggestions. Never below the current stop, never at or
-   above the price. */
-function trailFor(t) {
-  const bars = barsOf(t.s);
-  const p = priceOf(t.s);
-  if (!bars.length || p == null) return [];
-  const R = riskPS(t);
-  const i0 = firstIdx(bars, t.opened);
-  const since = i0 < 0 ? [] : bars.slice(i0);
-  const hi = Math.max(p, t.entry, ...since.map(b => b.high));
-  const a = atr(bars);
-  const room = p - 0.5 * (a || 0);   // a stop closer than half an ATR is noise, not a trail
-  const out = [];
-  if (t.stop < t.entry && hi >= t.entry + R && t.entry < room) {
-    out.push({ k: 'be', p: t.entry, label: 'Breakeven' });
-  }
-  if (a) {
-    const c = r2(hi - 3 * a);
-    if (c > t.stop && c < room) out.push({ k: 'atr', p: c, label: 'Chandelier 3ATR' });
-  }
-  if (a && i0 >= 0) {
-    const lows = pivots(bars, 2, i0).lo;
-    const last = lows[lows.length - 1];
-    if (last) {
-      const s = r2(last.p - 0.1 * a);
-      if (s > t.stop && s < room) out.push({ k: 'swing', p: s, label: 'שפל מבני' });
-    }
-  }
-  return out.sort((x, y) => y.p - x.p);
-}
+/* Trailing stop suggestions, best first: the same ones the server sends. */
+function trailFor(t) { return SL.trailFor(t, priceOf(t.s), barsOf(t.s)); }
 
-/* What to do with a position before a report. Same wording as the
-   notification the server sends. */
-function earningsAdvice(t, p) {
-  const r = (p - t.entry) / riskPS(t);
-  const at = 'כרגע ' + ltr(rFmt(r));
-  if (t.stop >= t.entry) return at + ', הסטופ כבר מעל הכניסה. שים לב: פער בדוח יכול לדלג מעל הסטופ.';
-  if (r >= 1) return at + '. שקול למכור חלק או להעלות את הסטופ לכניסה לפני הדוח.';
-  if (r > 0) return at + '. שקול להקטין את הפוזיציה: פער בדוח יכול לדלג מעל הסטופ.';
-  return at + '. שקול לצאת או להקטין: פער בדוח יכול לדלג מעל הסטופ ולהפסיד יותר מ-1R.';
-}
+/* What to do with a position before a report: the server's wording. */
+function earningsAdvice(t, p) { return SL.earningsAdvice(t, p, r => ltr(rFmt(r))); }
 
 function applyTrail(btn, id, p, k) {
   if (!confirmTap(btn, 'אשר סטופ ' + usd(p))) return;

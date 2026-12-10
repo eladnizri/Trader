@@ -17,7 +17,28 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INDEX = os.path.join(ROOT, "index.html")
 SW = os.path.join(ROOT, "sw.js")
-ASSETS = ["app.js", "style.css"]
+ASSETS = ["app.js", "style.css", "shared/logic.js"]
+# Supabase deploys a function's own folder only, so the shared logic is copied
+# into each function that imports it. The copy is never edited by hand:
+# tests/logic.test.mjs fails if it differs from shared/logic.js.
+SHARED = {"shared/logic.js": ["supabase/functions/check-alerts/logic.js"]}
+
+
+def copy_shared():
+    for src, copies in SHARED.items():
+        with open(os.path.join(ROOT, src), "rb") as fh:
+            body = fh.read()
+        for dst in copies:
+            path = os.path.join(ROOT, dst)
+            old = None
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    old = fh.read()
+            if old != body:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(body)
+                print(f"  {src} -> {dst}")
 
 
 def short_hash(path):
@@ -36,6 +57,8 @@ def main():
     if not os.path.exists(INDEX):
         print("index.html not found", file=sys.stderr)
         return 1
+
+    copy_shared()
 
     with open(INDEX, encoding="utf-8") as fh:
         html = original = fh.read()

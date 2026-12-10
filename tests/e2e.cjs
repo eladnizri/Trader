@@ -296,6 +296,40 @@ async function screens(browser, base, storageState) {
   }
 }
 
+/* The app's trailing stop and earnings advice come from shared/logic.js,
+   the same module the alert server runs. */
+async function sharedLogic(browser, base, storageState) {
+  const ctx = await browser.newContext({ viewport: PHONE, storageState });
+  await ctx.addInitScript(withMarketData, BARS);
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  await page.goto(base);
+  await page.waitForSelector('.tab[data-tab="chart"]');
+  await page.fill('#q', 'nvda');
+  await page.press('#q', 'Enter');
+  await page.waitForSelector('#chart canvas');
+  const r = await page.evaluate(() => {
+    const bars = barsOf('NVDA'), p = priceOf('NVDA');
+    for (let back = 15; back < 200; back += 5) {
+      const b = bars[bars.length - back];
+      const t = { s: 'NVDA', entry: b.close, stop: +(b.close * 0.92).toFixed(2), stop0: +(b.close * 0.92).toFixed(2), opened: b.time };
+      const app = trailFor(t);
+      if (app.length) {
+        return { loaded: typeof SL === 'object', app, shared: SL.trailFor(t, p, bars),
+                 advice: earningsAdvice(t, p), plain: SL.earningsAdvice(t, p) };
+      }
+    }
+    return { loaded: typeof SL === 'object', app: [] };
+  });
+  ok(r.loaded, 'the shared logic module is loaded (window.SL)');
+  ok(r.app.length > 0 && JSON.stringify(r.app) === JSON.stringify(r.shared),
+    'the app\'s trailing-stop suggestion is the shared one: ' + (r.app[0] ? r.app[0].label + ' $' + r.app[0].p : 'none'));
+  ok(r.advice && r.advice.replace(/<[^>]+>/g, '').replace('\u2212', '-').replace(/^כרגע ([+-]?)([\d.]+)R/, 'כרגע $1$2R')
+    .slice(-30) === r.plain.slice(-30), 'the earnings advice wording is the server\'s');
+  noErrors(errs, 'shared logic');
+  await ctx.close();
+}
+
 /* ---------------------------------------------------------------- 3: accounts */
 async function accounts(browser, base) {
   const device = async () => {
@@ -651,6 +685,7 @@ async function marketDataLive(browser, base, storageState) {
     await ctx.close();
 
     console.log('Screens'); await screens(browser, base, storageState);
+    console.log('Shared logic'); await sharedLogic(browser, base, storageState);
     console.log('Accounts and sync'); await accounts(browser, base);
     if (OLD) { console.log('Side by side with the personal app'); await sideBySide(browser, origin, storageState); }
     else console.log('Side by side: skipped (no --old)');
