@@ -22,6 +22,11 @@
  *      service workers.
  *   5. The update flow: a new sw.js shows the "new version" dialog, and
  *      "update now" reloads into the new version.
+ *   6. Market data: connecting keys in Settings, a bad key, a spent quota
+ *      (simulated), and with --live real Twelve Data and Finnhub calls.
+ *      --live expects the network to add the real keys itself (the cloud
+ *      environment's network secrets): the test types placeholders and
+ *      strips them from each request.
  *
  * The app is served from a temporary copy so the update test can change
  * sw.js without touching the working tree.
@@ -40,6 +45,7 @@ const OLD = arg('--old');
 const SHOTS = arg('--shots');
 const USERS = arg('--users') ? JSON.parse(fs.readFileSync(arg('--users'), 'utf8')) : null;
 const DELETE_B = args.includes('--delete-b');
+const LIVE = args.includes('--live');
 if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
 if (!USERS) { console.error('--users is required: the app cannot be used signed out'); process.exit(2); }
 
@@ -490,6 +496,136 @@ async function updateFlow(browser, base, storageState) {
   await ctx.close();
 }
 
+/* ---------------------------------------------------------------- 6: market data */
+async function connectKeys(page, td, fh) {
+  await tab(page, 'settings');
+  for (const [p, key] of [['td', td], ['fh', fh]]) {
+    if (!key) continue;
+    await page.fill('#mdIn-' + p, key);
+    await page.click(`#mdIn-${p} >> xpath=ancestor::div[contains(@class,"md-row")]//button[contains(.,"חבר")]`);
+  }
+}
+async function removeKeys(page) {
+  await tab(page, 'settings');
+  for (let i = 0; i < 2; i++) {
+    const b = page.locator('#mdBox button:has-text("הסר")').first();
+    if (!(await b.count())) break;
+    await b.click();
+    await page.locator('#mdBox button.confirm').click();
+    await page.waitForTimeout(1500);
+  }
+}
+
+/* Twelve Data and Finnhub answered by the test: a bad key and a spent quota. */
+async function marketDataErrors(browser, base, storageState) {
+  const ctx = await browser.newContext({ viewport: PHONE, locale: 'he-IL', storageState });
+  await ctx.route('https://api.twelvedata.com/**', route => {
+    const u = new URL(route.request().url());
+    const key = u.searchParams.get('apikey');
+    const body = key === 'bad-key-0000'
+      ? { code: 401, message: 'apikey parameter is incorrect', status: 'error' }
+      : u.pathname === '/api_usage' ? { daily_usage: 795, plan_daily_limit: 800, plan_category: 'basic' }
+      : u.pathname === '/time_series'
+        ? { code: 429, message: 'You have run out of API credits for the day.', status: 'error' }
+        : { data: [] };
+    route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
+  });
+  await ctx.route('https://finnhub.io/**', route => route.fulfill({ status: 401, contentType: 'application/json',
+    headers: { 'access-control-allow-origin': '*' }, body: '{"error":"Invalid API key."}' }));
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  await page.goto(base);
+  await synced(page);
+  await page.evaluate(() => { localStorage.removeItem('mu_mdkeys'); renderMd(true); });
+
+  await connectKeys(page, 'bad-key-0000', 'bad-fh-key-0000');
+  await page.waitForFunction(() => /לא תקין/.test(document.querySelector('#mdErr-td').textContent) &&
+                                   /לא תקין/.test(document.querySelector('#mdErr-fh').textContent));
+  ok(true, 'a bad key, either provider: "המפתח לא תקין"');
+  await shot(page, 'md-badkey');
+
+  // A good key, then a day with no credits left: the chart says so plainly.
+  await page.fill('#mdIn-td', 'good-key-0000');
+  await page.click('#mdBox .md-row:first-child button:has-text("חבר")');
+  await page.waitForFunction(() => !!mdKeys().td, null, { timeout: 15000 });
+  ok(/נוצלו היום/.test(await page.textContent('#mdBox')), 'connected: settings shows the day\'s usage');
+  await tab(page, 'chart');
+  await page.fill('#q', 'ZZZT');
+  await page.press('#q', 'Enter');
+  await page.waitForFunction(() => /מכסה היומית/.test(document.querySelector('#chartMsg').textContent), null, { timeout: 15000 });
+  ok(true, 'a spent quota: "הגעת למכסה היומית של Twelve Data"');
+  await shot(page, 'md-quota');
+  await removeKeys(page);
+  noErrors(errs.filter(e => !/status of 401/.test(e)), 'market-data errors');
+  await ctx.close();
+}
+
+/* The real providers, through the environment's injected keys. */
+async function marketDataLive(browser, base, storageState) {
+  const ctx = await browser.newContext({ viewport: PHONE, locale: 'he-IL', storageState });
+  const calls = {};
+  for (const [host, param] of [['https://api.twelvedata.com/**', 'apikey'], ['https://finnhub.io/**', 'token']]) {
+    await ctx.route(host, route => {
+      const u = new URL(route.request().url());
+      u.searchParams.delete(param);
+      calls[u.pathname] = (calls[u.pathname] || 0) + 1;
+      route.continue({ url: u.toString() });
+    });
+  }
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  await page.goto(base);
+  await synced(page);
+  await page.evaluate(() => { localStorage.removeItem('mu_mdkeys'); localStorage.removeItem('mu_logos'); renderMd(true); });
+  await connectKeys(page, 'proxy-injected-td', 'proxy-injected-fh');
+  await page.waitForFunction(() => mdKeys().td && mdKeys().fh, null, { timeout: 20000 });
+  ok(true, 'both real keys connect');
+  const server = await page.evaluate(async () => (await SB.from('market_keys').select('provider, hint')).data);
+  ok(server.length === 2 && !JSON.stringify(server).includes('proxy-injected'), 'the server keeps the keys, showing only their last characters');
+
+  // Search, then the chart from real candles.
+  await tab(page, 'chart');
+  if (await page.isVisible('#chartBox')) await page.evaluate(() => backToList());
+  await page.fill('#q', 'AAP');
+  await page.waitForSelector('#sugg:not([hidden]) .sugg-i', { timeout: 15000 });
+  ok((await page.textContent('#sugg')).includes('AAPL'), 'search suggests AAPL for "AAP"');
+  await page.click('#sugg .sugg-i:has-text("AAPL")');
+  await page.waitForSelector('#chart canvas', { timeout: 30000 });
+  await page.waitForFunction(() => CANDLES.AAPL && CANDLES.AAPL.bars.length > 200, null, { timeout: 30000 });
+  const info = await page.evaluate(() => ({ n: CANDLES.AAPL.bars.length, last: CANDLES.AAPL.bars.at(-1).time,
+    px: document.querySelector('#cPx').textContent, er: CANDLES.AAPL.er, want: lastSession() }));
+  ok(info.n > 200 && info.last <= info.want, `real candles: ${info.n} days, the last ${info.last} (no unfinished day)`);
+  await page.waitForFunction(() => /\$/.test(document.querySelector('#cPx').textContent), null, { timeout: 20000 });
+  ok(true, 'a live price from Finnhub: ' + (await page.textContent('#cPx')));
+  ok(!!(info.er && info.er.d), 'earnings date from Finnhub: ' + JSON.stringify(info.er));
+  await shot(page, 'live-chart');
+
+  // Opening it again uses the cache: no new candle call.
+  const before = calls['/time_series'] || 0;
+  await page.reload();
+  await synced(page);
+  await openSym(page, 'AAPL');
+  await page.waitForSelector('#chart canvas');
+  await page.waitForFunction(() => CANDLES.AAPL && CANDLES.AAPL.bars.length > 200);
+  ok((calls['/time_series'] || 0) === before, 'the second open comes from the cache, no credit spent');
+
+  // The logo's address comes from Finnhub; the image host itself is not
+  // reachable from this sandbox, so only the address is checked here.
+  await page.evaluate(() => backToList());
+  await page.waitForFunction(() => /^https:\/\//.test((store.get(K.logos, {}) || {}).AAPL || ''), null, { timeout: 20000 }).catch(() => {});
+  ok(/^https:\/\//.test(await page.evaluate(() => (store.get(K.logos, {}) || {}).AAPL || '')), 'the company logo address comes from Finnhub');
+  await shot(page, 'live-watchlist');
+  await tab(page, 'settings');
+  await page.waitForTimeout(1500);
+  ok(/נוצלו היום/.test(await page.textContent('#mdBox')), 'settings: ' + (await page.textContent('#tdUse')));
+  await shot(page, 'live-settings');
+  console.log('    calls made: ' + JSON.stringify(calls));
+  await removeKeys(page);
+  ok(await page.evaluate(() => !mdKeys().td && !mdKeys().fh), 'keys removed');
+  noErrors(errs.filter(e => !/static\d*\.finnhub\.io/.test(e)), 'live market data');
+  await ctx.close();
+}
+
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const origin = 'http://localhost:' + server.address().port;
@@ -505,6 +641,12 @@ async function updateFlow(browser, base, storageState) {
     const page = await ctx.newPage();
     await page.goto(base);
     await signIn(page, USERS.a);
+    // No market-data keys left over from an earlier run.
+    await page.evaluate(async () => {
+      await SB.rpc('delete_market_key', { p_provider: 'twelvedata' });
+      await SB.rpc('delete_market_key', { p_provider: 'finnhub' });
+      localStorage.removeItem('mu_mdkeys');
+    });
     const storageState = await ctx.storageState();
     await ctx.close();
 
@@ -513,6 +655,9 @@ async function updateFlow(browser, base, storageState) {
     if (OLD) { console.log('Side by side with the personal app'); await sideBySide(browser, origin, storageState); }
     else console.log('Side by side: skipped (no --old)');
     console.log('Update flow'); await updateFlow(browser, base, storageState);
+    console.log('Market data'); await marketDataErrors(browser, base, storageState);
+    if (LIVE) await marketDataLive(browser, base, storageState);
+    else console.log('  - live providers: skipped (no --live)');
   } finally {
     await browser.close();
     server.close();

@@ -22,6 +22,8 @@ const K = {
   // The account: its session, the user it belongs to, and the state as last
   // agreed with the server.
   auth: 'mu_auth', uid: 'mu_uid', sbase: 'mu_sbase',
+  // Market data: the person's keys, the Twelve Data budget, and small caches.
+  mdkeys: 'mu_mdkeys', tdb: 'mu_tdb', er: 'mu_er', logos: 'mu_logos',
   mas: 'mu_mas', draws: 'mu_draws'
 };
 
@@ -226,16 +228,413 @@ function createTrade(o) {
 
 /* ================================================================ prices */
 /* ============================================================ market data
-   One seam for everything that comes from the market: candles, quotes and
-   logos. Without a connected provider the app is a journal only: setups and
-   trades can be recorded, but there is no chart and no live price.
-   A test stands in its own provider through window.MU_TEST_MD. */
+   One seam for everything that comes from the market: candles, quotes,
+   logos, earnings dates and symbol search. Each person brings their own
+   free keys:
+     Twelve Data  daily candles (1 credit per call; 8 a minute, 800 a day,
+                  and a call refused for the minute still counts for the
+                  day, so the budget below stops before the limit)
+     Finnhub      live quotes, earnings dates, logos (60 calls a minute)
+   Both are called straight from the browser; both allow it (CORS).
+   Without a Twelve Data key the app is a journal only. A test can stand in
+   a provider of its own through window.MU_TEST_MD. */
+const TD_API = 'https://api.twelvedata.com';
+const FH_API = 'https://finnhub.io/api/v1';
+const TD_MIN = 8, TD_DAY = 800, TD_RESERVE = 60;   // the last 60 of the day only for charts being opened
+
+const mdKeys = () => store.get(K.mdkeys, {}) || {};
+/* A key a provider refused, so it is not asked again with it (each refused
+   Twelve Data call would still cost a credit) until the key changes. */
+const BADKEY = {};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function mdErr(kind, msg) { const e = new Error(msg || kind); e.md = kind; return e; }
+
+/* ---- the Twelve Data credit budget, per device: per minute with a queue,
+   per day (UTC, as Twelve Data counts) with a reserve kept for essentials. */
+function tdBudget() {
+  const day = new Date().toISOString().slice(0, 10);
+  let b = store.get(K.tdb, null);
+  if (!b || b.day !== day) b = { day, used: 0, recent: [], out: false };
+  b.recent = (b.recent || []).filter(t => Date.now() - t < 61e3);
+  return b;
+}
+async function tdTake(n, essential) {
+  for (;;) {
+    const b = tdBudget();
+    if (b.out || b.used + n > TD_DAY - (essential ? 0 : TD_RESERVE)) throw mdErr('quota');
+    if (b.recent.length + n <= TD_MIN) {
+      b.used += n;
+      for (let i = 0; i < n; i++) b.recent.push(Date.now());
+      store.set(K.tdb, b);
+      return;
+    }
+    const wait = 61e3 - (Date.now() - b.recent[0]);
+    if (!essential && wait > 3e3) throw mdErr('busy');
+    await sleep(wait);
+  }
+}
+async function tdGet(path, params, credits, essential) {
+  const key = mdKeys().td;
+  if (!key) throw mdErr('nokey');
+  if (BADKEY.td === key) throw mdErr('badkey');
+  if (credits) await tdTake(credits, essential);
+  const u = new URL(TD_API + '/' + path);
+  Object.entries(params || {}).forEach(([k, v]) => u.searchParams.set(k, v));
+  u.searchParams.set('apikey', key);
+  let j;
+  try { j = await getJson(u.toString(), 15000); }
+  catch (e) {
+    if (/HTTP 401/.test(e.message)) { BADKEY.td = key; throw mdErr('badkey'); }
+    if (/HTTP 429/.test(e.message)) j = { status: 'error', code: 429, message: '' };
+    else throw e;
+  }
+  if (j && j.status === 'error') {
+    if (j.code === 401) { BADKEY.td = key; throw mdErr('badkey'); }
+    if (j.code === 429) {
+      const b = tdBudget();
+      if (/for the day|daily/i.test(j.message || '')) b.out = true;
+      else b.recent = Array(TD_MIN).fill(Date.now());   // another device spent this minute
+      store.set(K.tdb, b);
+      throw mdErr(b.out ? 'quota' : 'busy');
+    }
+    if (j.code === 403) throw mdErr('plan', j.message);
+    if (j.code === 400 || j.code === 404) return null;   // no such symbol
+    throw mdErr('error', j.message);
+  }
+  return j;
+}
+
+async function fhGet(path, params) {
+  const key = mdKeys().fh;
+  if (!key) throw mdErr('nokey');
+  if (BADKEY.fh === key) throw mdErr('badkey');
+  const u = new URL(FH_API + '/' + path);
+  Object.entries(params || {}).forEach(([k, v]) => u.searchParams.set(k, v));
+  u.searchParams.set('token', key);
+  try { return await getJson(u.toString(), 10000); }
+  catch (e) {
+    if (/HTTP 401/.test(e.message)) { BADKEY.fh = key; throw mdErr('badkey'); }
+    if (/HTTP 429/.test(e.message)) throw mdErr('busy');
+    throw e;
+  }
+}
+
+/* ---- candles: kept in IndexedDB per symbol and asked for again only when
+   a trading session has closed since the last ask. Today's bar is built
+   from live quotes (barsOf) until the session closes. */
+const IDB = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('mu_md', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('candles', { keyPath: 'sym' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => { dbp = null; rej(r.error); };
+  }));
+  const run = (mode, fn) => open().then(db => new Promise((res, rej) => {
+    const t = db.transaction('candles', mode);
+    const req = fn(t.objectStore('candles'));
+    t.oncomplete = () => res(req && req.result);
+    t.onerror = () => rej(t.error);
+  }));
+  return {
+    get: sym => run('readonly', s => s.get(sym)).catch(() => null),
+    put: rec => run('readwrite', s => s.put(rec)).catch(() => {}),
+    drop: () => { dbp = null; try { indexedDB.deleteDatabase('mu_md'); } catch (e) {} }
+  };
+})();
+
+/* The newest session whose daily bar is final: today from 16:20 New York
+   time on a weekday, else the weekday before. A holiday asks once and is
+   then marked as checked. */
+function lastSession(now = Date.now()) {
+  const et = etParts(now);
+  let d = new Date(et.day + 'T12:00:00Z');
+  const wd = d.getUTCDay();
+  if (!(wd >= 1 && wd <= 5 && et.min >= 980)) {
+    do { d = new Date(d.getTime() - 864e5); } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+async function tdCandles(sym) {
+  const cached = await IDB.get(sym);
+  const want = lastSession();
+  if (cached && cached.checked >= want) return cached;
+  let j;
+  try {
+    // A short top-up when the cache is deep enough: the same one credit.
+    const size = cached && cached.bars.length >= 250 ? 30 : 320;
+    j = await tdGet('time_series', { symbol: sym, interval: '1day', outputsize: size, order: 'ASC' }, 1, true);
+  } catch (e) {
+    if (cached && cached.bars.length) return cached;   // over the quota or offline: yesterday's chart still helps
+    throw e;
+  }
+  if (!j || !Array.isArray(j.values)) {
+    const none = { sym, bars: [], checked: want, at: Date.now() };
+    IDB.put(none);
+    return none;
+  }
+  const fresh = j.values.map(v => [v.datetime.slice(0, 10), +v.open, +v.high, +v.low, +v.close, +v.volume || 0])
+    .filter(b => b[0] <= want && isFinite(b[4]));
+  let bars = fresh;
+  if (cached && cached.bars.length && fresh.length && fresh.length < 300) {
+    bars = cached.bars.filter(b => b[0] < fresh[0][0]).concat(fresh);
+  }
+  const rec = { sym, bars: bars.slice(-400), checked: want, at: Date.now() };
+  IDB.put(rec);
+  return rec;
+}
+
+/* ---- earnings dates (Finnhub), asked at most twice a day per symbol. */
+async function fhEarnings(sym) {
+  if (!mdKeys().fh) return null;
+  const all = store.get(K.er, {}) || {};
+  const c = all[sym];
+  if (c && Date.now() - c.at < 12 * 3600e3) return c.d ? { d: c.d } : null;
+  try {
+    const to = isoDay(new Date(Date.now() + 100 * 864e5));
+    const j = await fhGet('calendar/earnings', { symbol: sym, from: isoDay(), to });
+    const d = ((j && j.earningsCalendar) || []).map(x => x.date).filter(x => x >= isoDay()).sort()[0] || null;
+    all[sym] = { d, at: Date.now() };
+    store.set(K.er, all);
+    return d ? { d } : null;
+  } catch (e) { return c && c.d ? { d: c.d } : null; }
+}
+
+/* ---- logos (Finnhub company profile), asked once per symbol. */
+const LOGO_REQ = new Set();
+let LOGO_PAINT = 0;
+function mdLogo(sym) {
+  const all = store.get(K.logos, {}) || {};
+  if (sym in all) return all[sym] || null;
+  if (mdKeys().fh && !LOGO_REQ.has(sym) && LOGO_REQ.size < 40) {
+    LOGO_REQ.add(sym);
+    fhGet('stock/profile2', { symbol: sym }).then(j => {
+      const m = store.get(K.logos, {}) || {};
+      m[sym] = (j && j.logo) || '';
+      store.set(K.logos, m);
+      if (m[sym]) {
+        clearTimeout(LOGO_PAINT);
+        LOGO_PAINT = setTimeout(() => { if (TAB === 'chart' && !$('#chartHome').hidden) renderWatchlist(); }, 300);
+      }
+    }).catch(() => {}).finally(() => LOGO_REQ.delete(sym));
+  }
+  return null;
+}
+
+/* ---- quotes: Finnhub, one call per symbol. Without a Finnhub key, Twelve
+   Data in one batch, at most every five minutes and only for what is
+   being watched closely, since each symbol costs a credit. */
+let TDQ_AT = 0;
+async function mdQuotes(syms) {
+  const open = marketStatus().open;
+  if (mdKeys().fh) {
+    const out = {};
+    const list = syms.slice(0, 50);
+    for (let i = 0; i < list.length; i += 6) {
+      await Promise.all(list.slice(i, i + 6).map(s => fhGet('quote', { symbol: s })
+        .then(q => { if (q && q.c > 0) out[s] = { p: q.c, c: q.dp, at: Date.now(), live: open }; })
+        .catch(() => {})));
+    }
+    return out;
+  }
+  if (!mdKeys().td || Date.now() - TDQ_AT < 5 * 60e3) return {};
+  TDQ_AT = Date.now();
+  const few = [...new Set([CUR.sym, ...openTrades().map(t => t.s)].filter(Boolean))].slice(0, 5);
+  if (!few.length) return {};
+  const j = await tdGet('quote', { symbol: few.join(',') }, few.length, false).catch(() => null);
+  const out = {};
+  if (j) {
+    const rows = few.length === 1 ? { [few[0]]: j } : j;
+    Object.entries(rows).forEach(([s, q]) => {
+      if (q && q.close) out[s] = { p: +q.close, c: +q.percent_change, at: Date.now(), live: open };
+    });
+  }
+  return out;
+}
+
+/* ---- search: Twelve Data's symbol search costs no credits. US stocks and
+   ETFs only, as everything else in the app assumes them. */
+async function mdSearch(q) {
+  if (!mdKeys().td) return [];
+  const j = await tdGet('symbol_search', { symbol: q, outputsize: 30 }, 0, false).catch(() => null);
+  const seen = new Set();
+  return ((j && j.data) || [])
+    .filter(x => x.country === 'United States' && /Common Stock|ETF/.test(x.instrument_type || '') && /^[A-Z][A-Z0-9.\-]{0,9}$/.test(x.symbol))
+    .filter(x => !seen.has(x.symbol) && seen.add(x.symbol))
+    .slice(0, 6)
+    .map(x => ({ s: x.symbol, n: x.instrument_name }));
+}
+
 const MD = window.MU_TEST_MD || {
-  ready: () => false,
-  candles: () => Promise.resolve(null),     // {bars: [[t, o, h, l, c, v], ...], er} or null
-  quotes: () => Promise.resolve({}),        // {SYM: {p, c, at, live}}
-  logo: () => null                          // url or null
+  ready: () => !!mdKeys().td,
+  candles: async sym => {
+    const [c, er] = await Promise.all([tdCandles(sym), fhEarnings(sym)]);
+    return c && c.bars.length ? { bars: c.bars, er } : null;
+  },
+  quotes: mdQuotes,
+  logo: mdLogo,
+  search: mdSearch
 };
+
+/* ---- settings: connecting the market-data keys. Each key is checked with
+   one cheap call before it is kept, then saved to the account (encrypted on
+   the server) and on this device. */
+const MD_INFO = {
+  td: { name: 'Twelve Data', provider: 'twelvedata', what: 'גרפים: נרות יומיים וחיפוש מניות.',
+        steps: '1. נרשמים בחינם ב-<a href="https://twelvedata.com/register" target="_blank" rel="noopener">twelvedata.com</a> (תוכנית Basic).<br>' +
+               '2. אחרי הכניסה: <b>API Keys</b> בתפריט, ומעתיקים את המפתח.<br>3. מדביקים כאן ולוחצים "חבר".' },
+  fh: { name: 'Finnhub', provider: 'finnhub', what: 'מחירים חיים, תאריכי דוחות ולוגואים. ההתראות משתמשות בו כשהאפליקציה סגורה.',
+        steps: '1. נרשמים בחינם ב-<a href="https://finnhub.io/register" target="_blank" rel="noopener">finnhub.io</a>.<br>' +
+               '2. המפתח מופיע מיד בלוח הבקרה (Dashboard), תחת <b>API Key</b>.<br>3. מדביקים כאן ולוחצים "חבר".' }
+};
+let MD_EDIT = null;              // a connected provider whose key is being replaced
+let TD_USAGE = null;             // {used, day, at} from Twelve Data itself
+
+function tdUsed() {
+  const b = tdBudget();
+  return Math.max(b.used, TD_USAGE && TD_USAGE.day === b.day ? TD_USAGE.used : 0);
+}
+const tdUsageLine = () => `נוצלו היום ${ltr(String(tdUsed()))} מתוך ${ltr(String(TD_DAY))} קרדיטים`;
+
+/* Twelve Data's own count includes the other devices; asking costs a
+   credit, so at most every ten minutes and only with Settings open. */
+async function refreshTdUsage() {
+  if (TD_USAGE && Date.now() - TD_USAGE.at < 10 * 60e3) return;
+  TD_USAGE = Object.assign(TD_USAGE || { used: 0 }, { at: Date.now() });
+  const j = await tdGet('api_usage', {}, 1, false).catch(() => null);
+  if (!j || j.daily_usage == null) return;
+  const b = tdBudget();
+  TD_USAGE = { used: j.daily_usage, day: b.day, at: Date.now() };
+  if (j.daily_usage > b.used) { b.used = j.daily_usage; store.set(K.tdb, b); }
+  const el = $('#tdUse');
+  if (el) el.innerHTML = tdUsageLine();
+}
+
+function renderMd(force) {
+  const box = $('#mdBox');
+  if (!box) return;
+  if (!force && box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  if (!force && ARMED && box.contains(ARMED.btn)) return;
+  const keys = mdKeys();
+  box.innerHTML = ['td', 'fh'].map(p => {
+    const i = MD_INFO[p], k = keys[p];
+    const head = `<div class="md-h"><b>${ltr(i.name)}</b><span class="badge ${k ? 'ok' : 'warn'}">${k ? 'מחובר' : 'לא מחובר'}</span></div>
+      <p class="hint">${i.what}</p>`;
+    if (k && MD_EDIT !== p) {
+      return `<div class="md-row">${head}<p class="hint">מפתח ${ltr('••••' + esc(k.slice(-4)))}</p>` +
+        (p === 'td' ? `<p class="hint" id="tdUse">${tdUsageLine()}</p>` : '') +
+        `<div class="btns"><button class="btn ghost" onclick="MD_EDIT = '${p}'; renderMd(true)">החלף מפתח</button>
+          <button class="btn text" onclick="mdRemove(this, '${p}')">הסר</button></div></div>`;
+    }
+    return `<div class="md-row">${head}<p class="hint md-steps">${i.steps}</p>
+      <div class="frow"><label class="fld"><span>מפתח ${ltr(i.name)}</span>
+        <input id="mdIn-${p}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" dir="ltr"></label></div>
+      <div class="fld-err" id="mdErr-${p}" role="alert"></div>
+      <div class="btns"><button class="btn" onclick="mdConnect(this, '${p}')">חבר</button>` +
+        (MD_EDIT === p ? `<button class="btn text" onclick="MD_EDIT = null; renderMd(true)">ביטול</button>` : '') + `</div></div>`;
+  }).join('');
+  if (keys.td) refreshTdUsage();
+}
+
+/* null when the key works, else what to tell the person. */
+async function mdCheck(p, key) {
+  try {
+    if (p === 'td') {
+      const j = await getJson(TD_API + '/api_usage?apikey=' + encodeURIComponent(key), 12000);
+      const b = tdBudget();
+      b.used += 1; b.recent.push(Date.now()); store.set(K.tdb, b);
+      if (j && j.status === 'error') return j.code === 429 ? 'יותר מדי בקשות בדקה האחרונה. נסה שוב בעוד דקה.' : 'המפתח לא תקין. בדוק שהעתקת את כולו.';
+      if (!j || !j.plan_daily_limit) return 'המפתח לא תקין. בדוק שהעתקת את כולו.';
+      TD_USAGE = { used: j.daily_usage || 0, day: b.day, at: Date.now() };
+      return null;
+    }
+    const j = await getJson(FH_API + '/quote?symbol=AAPL&token=' + encodeURIComponent(key), 12000);
+    return j && typeof j.c === 'number' ? null : 'המפתח לא תקין. בדוק שהעתקת את כולו.';
+  } catch (e) {
+    if (/HTTP (401|403)/.test(e.message)) return 'המפתח לא תקין. בדוק שהעתקת את כולו.';
+    if (/HTTP 429/.test(e.message)) return 'יותר מדי בקשות בדקה האחרונה. נסה שוב בעוד דקה.';
+    return 'אין חיבור לאינטרנט. נסה שוב כשיש רשת.';
+  }
+}
+
+async function mdConnect(btn, p) {
+  const err = $('#mdErr-' + p);
+  const key = $('#mdIn-' + p).value.replace(/\s+/g, '');
+  if (key.length < 8) { err.textContent = 'הדבק את המפתח המלא.'; return; }
+  if (busy(btn, 3000)) return;
+  err.textContent = '';
+  btn.textContent = 'בודק…';
+  const problem = await mdCheck(p, key);
+  if (!problem) {
+    let error = null;
+    try { ({ error } = await sbClient().rpc('set_market_key', { p_provider: MD_INFO[p].provider, p_key: key })); }
+    catch (e) { error = e; }
+    if (error) {
+      err.textContent = isNetErr(error) ? 'אין חיבור לאינטרנט. נסה שוב.' : 'לא הצלחתי לשמור את המפתח. נסה שוב.';
+      btn.textContent = 'חבר';
+      return;
+    }
+    const keys = mdKeys();
+    keys[p] = key;
+    store.set(K.mdkeys, keys);
+    if (p === 'fh') store.set(K.logos, {});
+    MD_EDIT = null;
+    haptic(10);
+    toast(MD_INFO[p].name + ' מחובר');
+    marketDataChanged();
+    renderMd(true);
+    return;
+  }
+  err.textContent = problem;
+  btn.textContent = 'חבר';
+  haptic(20);
+}
+
+async function mdRemove(btn, p) {
+  if (!confirmTap(btn, 'להסיר? לחץ שוב')) return;
+  if (busy(btn, 3000)) return;
+  let error = null;
+  try { ({ error } = await sbClient().rpc('delete_market_key', { p_provider: MD_INFO[p].provider })); }
+  catch (e) { error = e; }
+  if (error) { toast(isNetErr(error) ? 'אין חיבור לאינטרנט. המפתח לא הוסר' : 'ההסרה נכשלה. נסה שוב'); renderMd(true); return; }
+  const keys = mdKeys();
+  delete keys[p];
+  store.set(K.mdkeys, keys);
+  toast('המפתח של ' + MD_INFO[p].name + ' הוסר');
+  marketDataChanged();
+  renderMd(true);
+}
+
+/* ---- symbol search suggestions while typing. */
+let SUGG_T = 0;
+function initSearch() {
+  const q = $('#q'), box = $('#sugg');
+  q.addEventListener('input', () => {
+    clearTimeout(SUGG_T);
+    const v = q.value.trim();
+    if (!v || !MD.search || !MD.ready()) { box.hidden = true; return; }
+    SUGG_T = setTimeout(async () => {
+      const res = await MD.search(v).catch(() => []);
+      if (q.value.trim() !== v) return;
+      box.innerHTML = res.map(r => `<button type="button" class="sugg-i" onpointerdown="event.preventDefault()" ` +
+        `onclick="pickSugg('${esc(r.s)}')"><b>${esc(r.s)}</b><span>${esc(r.n || '')}</span></button>`).join('');
+      box.hidden = !res.length;
+    }, 300);
+  });
+  q.addEventListener('blur', () => setTimeout(() => { box.hidden = true; }, 200));
+}
+function pickSugg(sym) { $('#sugg').hidden = true; openSymbol(sym); }
+
+/* What the person reads when market data fails. */
+function mdProblem(e) {
+  const k = e && e.md;
+  if (k === 'quota') return { t: 'הגעת למכסה היומית של Twelve Data', s: 'הגרפים יתעדכנו מחר. המחירים ממשיכים להתעדכן.' };
+  if (k === 'badkey') return { t: 'מפתח נתוני השוק לא תקין', s: 'אפשר להחליף אותו בהגדרות, בכרטיס "נתוני שוק".', settings: true };
+  if (k === 'busy') return { t: 'יותר מדי בקשות בדקה האחרונה', s: 'נסה שוב בעוד דקה.' };
+  if (k === 'nokey') return { t: 'אין עדיין נתוני שוק', s: 'צריך לחבר מפתח בהגדרות.', settings: true };
+  return { t: 'אין חיבור', s: 'לא הצלחתי לטעון את הגרף. נסה שוב כשיש רשת.' };
+}
 
 const PX = {};               // sym -> {p, at}
 let QUOTE_AT = 0;
@@ -671,6 +1070,7 @@ function cleanSym(s) {
 function submitSearch(e) {
   e.preventDefault();
   const v = $('#q').value;
+  $('#sugg').hidden = true;
   if (!cleanSym(v)) { toast('סימבול לא תקין'); return; }
   openSymbol(v);
 }
@@ -989,7 +1389,9 @@ async function openSymbol(raw, opts = {}) {
     if (opts.edit) startSetup(opts.edit);
   } catch (e) {
     if (CUR.sym === sym && !CANDLES[sym]) {
-      showMsg('<b>אין חיבור</b>לא הצלחתי לטעון את הגרף. נסה שוב כשיש רשת.');
+      const m = mdProblem(e);
+      showMsg(`<div><b>${m.t}</b>${m.s}` + (m.settings
+        ? `<div class="msg-btns"><button class="btn sm" onclick="goTab('settings', 'mdCard')">להגדרות</button></div>` : '') + '</div>');
     }
   }
   loadQuotes(true);
@@ -998,7 +1400,7 @@ async function openSymbol(raw, opts = {}) {
 function noMarketData() {
   showMsg(`<div><b>אין עדיין נתוני שוק</b>כדי לראות גרף ומחירים, צריך לחבר מפתח ${ltr('Twelve Data')} אישי בהגדרות. ` +
           `בינתיים אפשר לתעד סטאפים ועסקאות.` +
-          `<div class="msg-btns"><button class="btn sm" onclick="goTab('settings')">להגדרות</button></div></div>`);
+          `<div class="msg-btns"><button class="btn sm" onclick="goTab('settings', 'mdCard')">להגדרות</button></div></div>`);
 }
 
 /* Forget a symbol that has no data: out of the recent chips and the list. */
@@ -2821,6 +3223,7 @@ function renderSettings() {
   const th = store.get(K.theme, 'auto');
   document.querySelectorAll('#themeSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === th));
   renderAccount();
+  renderMd();
   const v = /[?&]v=([0-9a-f]+)/.exec(($('script[src*="app.js"]') || {}).src || '');
   $('#about').innerHTML = 'גרסה ' + (v ? v[1].slice(0, 7) : 'פיתוח') +
     ' · גרפים: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener">TradingView Lightweight Charts</a>';
@@ -2965,13 +3368,46 @@ function onSignedIn(user) {
   if (SST.state === 'none') SST = { state: 'syncing', msg: '', at: 0 };
   paintSync();
   syncState();
+  pullMarketKeys();
+}
+
+/* The server holds the person's market-data keys (encrypted), so a new
+   device gets them at sign-in and a key removed elsewhere goes here too. */
+async function pullMarketKeys() {
+  if (!USER || !SB || window.MU_TEST_MD) return;
+  let rows;
+  try {
+    const res = await SB.rpc('get_market_keys');
+    if (res.error) return;
+    rows = res.data || [];
+  } catch (e) { return; }
+  const next = {};
+  rows.forEach(r => { if (r.provider === 'twelvedata') next.td = r.api_key; if (r.provider === 'finnhub') next.fh = r.api_key; });
+  const before = mdKeys();
+  if (before.td === next.td && before.fh === next.fh) return;
+  store.set(K.mdkeys, next);
+  if (before.fh !== next.fh) store.set(K.logos, {});
+  marketDataChanged();
+}
+
+/* A key arrived, changed or went: everything that shows market data again. */
+function marketDataChanged() {
+  Object.keys(CANDLES).forEach(s => delete CANDLES[s]);
+  Object.keys(WL_TRY).forEach(s => delete WL_TRY[s]);
+  QUOTE_AT = 0;
+  if ($('#p-settings').classList.contains('on')) renderMd();
+  if (CUR.sym && !$('#chartBox').hidden) openSymbol(CUR.sym, { stay: true });
+  else renderWatchlist();
+  loadQuotes(true);
 }
 
 /* What belongs to the person, not to the device: everything but the theme,
    the chart range and the RSI toggle. */
 function clearLocal() {
-  [K.setups, K.trades, K.alerts, K.lines, K.draws, K.watchlist, K.recent, K.mas, K.risk, K.sbase, K.uid]
+  [K.setups, K.trades, K.alerts, K.lines, K.draws, K.watchlist, K.recent, K.mas, K.risk, K.sbase, K.uid,
+   K.mdkeys, K.tdb, K.er, K.logos]
     .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+  IDB.drop();
 }
 
 async function signOut(btn) {
@@ -3442,6 +3878,7 @@ function boot() {
   new ResizeObserver(() => requestAnimationFrame(layoutPills)).observe($('#chartWrap'));
   renderRecent();
   initWatchlist();
+  initSearch();
   initPullRefresh();
   initSheet();
   renderWatchlist();

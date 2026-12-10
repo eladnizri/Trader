@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=536a5a29f7">
+<link rel="stylesheet" href="style.css?v=3163449918">
 <script>
   // Before first paint, so a forced theme never flashes the other one.
   try {
@@ -77,6 +77,7 @@
                  enterkeyhint="go" aria-label="סימבול">
           <button class="btn sm" type="submit">פתח</button>
         </form>
+        <div class="sugg" id="sugg" hidden role="listbox" aria-label="הצעות"></div>
         <div class="chips" id="recent"></div>
       </header>
       <div class="wl" id="watchlistCards" role="list" aria-label="רשימת מעקב"></div>
@@ -206,9 +207,10 @@
       <div id="acctBox"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="mdCard">
       <h2 class="card-t">נתוני שוק</h2>
-      <div id="mdBox"><p class="hint">גרפים ומחירים מגיעים ממפתח <span class="ltr">Twelve Data</span> אישי וחינמי. החיבור יתווסף בקרוב.</p></div>
+      <p class="hint">גרפים ומחירים מגיעים משני מפתחות אישיים וחינמיים. כל אחד מחבר את שלו, והמפתחות נשמרים מוצפנים בחשבון.</p>
+      <div id="mdBox"></div>
     </div>
 
     <div class="card">
@@ -278,6 +280,6 @@
 
 <script src="vendor/lightweight-charts-4.2.3.js"></script>
 <script src="vendor/supabase-js-2.120.0.js"></script>
-<script src="app.js?v=016f89d1d8"></script>
+<script src="app.js?v=09a664c6f1"></script>
 </body>
 </html>

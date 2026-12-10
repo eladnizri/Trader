@@ -1222,3 +1222,17 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .acct-more > summary { cursor: pointer; color: var(--primary); font-weight: 600; min-height: 44px;
   display: flex; align-items: center; list-style: none; }
 .acct-more > summary::-webkit-details-marker { display: none; }
+
+/* ---------------------------------------------------------------- market data */
+.md-row + .md-row { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+.md-h { display: flex; align-items: center; gap: 8px; }
+.md-steps { line-height: 1.7; }
+.md-steps a { color: var(--entry); }
+.sugg { margin-top: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.sugg[hidden] { display: none; }
+.sugg-i { display: flex; align-items: baseline; gap: 10px; width: 100%; min-height: 44px; padding: 10px 14px;
+  background: none; border: 0; border-bottom: 1px solid var(--line); color: var(--ink); font: inherit; text-align: start; cursor: pointer; }
+.sugg-i:last-child { border-bottom: 0; }
+.sugg-i b { direction: ltr; flex: none; }
+.sugg-i span { color: var(--muted); font-size: .875rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sugg-i:active, .sugg-i:hover { background: var(--surface-2); }
