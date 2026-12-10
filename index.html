@@ -16,12 +16,14 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=aded1f96bf">
+<link rel="stylesheet" href="style.css?v=cc849f4ba5">
 <script>
   // Before first paint, so a forced theme never flashes the other one.
   try {
     var t = JSON.parse(localStorage.getItem('mu_theme') || '"auto"');
     if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
+    // No saved session: the sign-in screen from the first paint, not after a flash of the app.
+    if (!localStorage.getItem('mu_auth')) document.documentElement.classList.add('signed-out');
     document.getElementById('themeColor').content =
       getComputedStyle(document.documentElement).getPropertyValue('--surface').trim();
   } catch (e) {}
@@ -201,7 +203,7 @@
 
     <div class="card">
       <h2 class="card-t">חשבון <span class="badge" id="syncBadge"></span></h2>
-      <div id="acctBox"><p class="hint">הנתונים נשמרים כרגע רק במכשיר הזה. כניסה לחשבון וסנכרון בין מכשירים יתווספו בקרוב.</p></div>
+      <div id="acctBox"></div>
     </div>
 
     <div class="card">
@@ -247,6 +249,22 @@
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<div class="auth" id="auth" role="dialog" aria-modal="true" aria-labelledby="auth-h">
+  <form class="auth-card" onsubmit="signIn(event)" novalidate>
+    <img class="auth-ico" src="icons/icon-192.png" alt="">
+    <h1 id="auth-h">סווינג פלוס</h1>
+    <p class="hint">כניסה עם המייל והסיסמה שקיבלת ממנהל האפליקציה.</p>
+    <label class="fld"><span>מייל</span>
+      <input id="authEmail" type="email" autocomplete="username" inputmode="email" autocapitalize="off"
+             autocorrect="off" spellcheck="false" dir="ltr" enterkeyhint="next"></label>
+    <label class="fld"><span>סיסמה</span>
+      <input id="authPw" type="password" autocomplete="current-password" dir="ltr" enterkeyhint="go"></label>
+    <div class="fld-err" id="authErr" role="alert"></div>
+    <button class="btn" id="authBtn" type="submit">כניסה</button>
+    <p class="hint auth-foot">שכחת סיסמה? מנהל האפליקציה יכול לאפס אותה.</p>
+  </form>
+</div>
+
 <div class="modal-update" id="update-modal" hidden role="dialog" aria-modal="true" aria-labelledby="update-h">
   <div class="update-card">
     <h2 id="update-h">גרסה חדשה מוכנה</h2>
@@ -257,6 +275,7 @@
 </div>
 
 <script src="vendor/lightweight-charts-4.2.3.js"></script>
-<script src="app.js?v=7d27d506a9"></script>
+<script src="vendor/supabase-js-2.120.0.js"></script>
+<script src="app.js?v=2e15336e5f"></script>
 </body>
 </html>

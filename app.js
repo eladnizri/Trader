@@ -19,8 +19,9 @@ const K = {
   setups: 'mu_setups', trades: 'mu_trades', alerts: 'mu_alerts',
   lines: 'mu_lines', recent: 'mu_recent', theme: 'mu_theme', watchlist: 'mu_watchlist',
   range: 'mu_range', rsi: 'mu_rsi', risk: 'mu_risk',
-  // Device sync: the state as last agreed with the server.
-  sbase: 'mu_sbase',
+  // The account: its session, the user it belongs to, and the state as last
+  // agreed with the server.
+  auth: 'mu_auth', uid: 'mu_uid', sbase: 'mu_sbase',
   mas: 'mu_mas', draws: 'mu_draws'
 };
 
@@ -2819,7 +2820,7 @@ function renderSettings() {
   paintRiskHint();
   const th = store.get(K.theme, 'auto');
   document.querySelectorAll('#themeSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === th));
-  paintSync();
+  renderAccount();
   const v = /[?&]v=([0-9a-f]+)/.exec(($('script[src*="app.js"]') || {}).src || '');
   $('#about').innerHTML = 'גרסה ' + (v ? v[1].slice(0, 7) : 'פיתוח') +
     ' · גרפים: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener">TradingView Lightweight Charts</a>';
@@ -2862,26 +2863,177 @@ function applyTheme() {
   destroyMinis('');
 }
 
+/* ======================================================= account
+   Email and password only. Accounts are created by the administrator in the
+   Supabase dashboard; there is no sign-up here. The session lives in
+   localStorage under mu_auth and refreshes itself. */
+const SB_URL = 'https://lrbphpdpsfmhqstihhyv.supabase.co';
+const SB_KEY = 'sb_publishable_AAPSYZ-KaTR9WyG7MR3qDg_W1wLX251';   // public by design; RLS guards the data
+let SB = null;
+let USER = null;                // {id, email} while signed in
+
+function sbClient() {
+  if (!SB && window.supabase) {
+    SB = window.supabase.createClient(SB_URL, SB_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false,
+              storageKey: K.auth, storage: window.localStorage }
+    });
+  }
+  return SB;
+}
+
+const isNetErr = e => !navigator.onLine || /fetch|network|load failed|timed? ?out/i.test((e && (e.message || e.name)) || '');
+function authError(e) {
+  if (isNetErr(e)) return 'אין חיבור לאינטרנט. נסה שוב כשיש רשת.';
+  const code = (e && e.code) || '';
+  if (code === 'invalid_credentials' || /invalid login/i.test((e && e.message) || '')) return 'המייל או הסיסמה לא נכונים.';
+  if (code === 'over_request_rate_limit' || (e && e.status === 429)) return 'יותר מדי ניסיונות. חכה כמה דקות ונסה שוב.';
+  if (code === 'user_banned') return 'החשבון חסום. פנה למנהל האפליקציה.';
+  if (code === 'weak_password') return 'הסיסמה חלשה מדי. בחר לפחות 8 תווים.';
+  if (code === 'same_password') return 'זו הסיסמה הנוכחית. בחר סיסמה אחרת.';
+  if (code === 'reauthentication_needed') return 'צריך להתנתק ולהתחבר מחדש לפני שינוי הסיסמה.';
+  return 'משהו השתבש. נסה שוב.';
+}
+
+function showAuth() {
+  USER = null;
+  document.documentElement.classList.add('signed-out');
+  paintSync();
+}
+
+async function signIn(e) {
+  e.preventDefault();
+  const btn = $('#authBtn'), err = $('#authErr');
+  const email = $('#authEmail').value.trim(), password = $('#authPw').value;
+  if (!email || !password) { err.textContent = 'מלא מייל וסיסמה.'; return; }
+  if (!sbClient()) { err.textContent = 'האפליקציה לא נטענה עד הסוף. רענן את הדף.'; return; }
+  if (busy(btn, 1500)) return;
+  err.textContent = '';
+  btn.textContent = 'נכנס…';
+  let res;
+  try { res = await SB.auth.signInWithPassword({ email, password }); }
+  catch (x) { res = { error: x }; }
+  btn.textContent = 'כניסה';
+  if (res.error) { err.textContent = authError(res.error); haptic(20); return; }
+  $('#authPw').value = '';
+  onSignedIn(res.data.user);
+}
+
+function onSignedIn(user) {
+  const was = store.get(K.uid, null);
+  if (was && was !== user.id) {
+    // Someone else used this device last: their data is not this person's.
+    clearLocal();
+    store.set(K.uid, user.id);
+    location.reload();
+    return;
+  }
+  store.set(K.uid, user.id);
+  USER = { id: user.id, email: user.email };
+  document.documentElement.classList.remove('signed-out');
+  if (SST.state === 'none') SST = { state: 'syncing', msg: '', at: 0 };
+  paintSync();
+  syncState();
+}
+
+/* What belongs to the person, not to the device: everything but the theme,
+   the chart range and the RSI toggle. */
+function clearLocal() {
+  [K.setups, K.trades, K.alerts, K.lines, K.draws, K.watchlist, K.recent, K.mas, K.risk, K.sbase, K.uid]
+    .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+}
+
+async function signOut(btn) {
+  if (!confirmTap(btn, 'להתנתק? לחץ שוב')) return;
+  if (busy(btn, 4000)) return;
+  await syncState();
+  if (unsynced()) {
+    toast('יש שינויים שעוד לא נשמרו בחשבון. התחבר לאינטרנט ונסה שוב');
+    return;
+  }
+  USER = null;
+  try { await sbClient().auth.signOut({ scope: 'local' }); } catch (e) {}
+  clearLocal();
+  location.reload();
+}
+
+async function deleteAccount(btn) {
+  if (!confirmTap(btn, 'למחוק לצמיתות? לחץ שוב')) return;
+  if (busy(btn, 6000)) return;
+  btn.textContent = 'מוחק…';
+  let error = null;
+  try { ({ error } = await sbClient().functions.invoke('delete-account', { method: 'POST' })); }
+  catch (e) { error = e; }
+  if (error) {
+    toast(isNetErr(error) ? 'אין חיבור לאינטרנט. החשבון לא נמחק' : 'המחיקה נכשלה. נסה שוב');
+    renderAccount(true);
+    return;
+  }
+  USER = null;
+  try { await sbClient().auth.signOut({ scope: 'local' }); } catch (e) {}
+  clearLocal();
+  location.reload();
+}
+
+async function changePassword(btn) {
+  const f = $('#newPw'), err = $('#pwErr');
+  if (f.value.length < 8) { err.textContent = 'לפחות 8 תווים.'; return; }
+  if (busy(btn, 2000)) return;
+  err.textContent = '';
+  let error = null;
+  try { ({ error } = await sbClient().auth.updateUser({ password: f.value })); }
+  catch (e) { error = e; }
+  if (error) { err.textContent = authError(error); return; }
+  f.value = '';
+  btn.closest('details').open = false;
+  haptic(10);
+  toast('הסיסמה עודכנה');
+}
+
+async function initAuth() {
+  const sb = sbClient();
+  if (!sb) { showAuth(); $('#authErr').textContent = 'האפליקציה לא נטענה עד הסוף. בדוק את החיבור ורענן.'; return; }
+  sb.auth.onAuthStateChange(ev => {
+    // The session ended elsewhere (account removed, password reset by the admin).
+    if (ev === 'SIGNED_OUT' && USER) { USER = null; clearLocal(); location.reload(); }
+  });
+  let session = null;
+  try { session = (await sb.auth.getSession()).data.session; } catch (e) {}
+  if (session) onSignedIn(session.user); else showAuth();
+}
+
 /* ======================================================= device sync
    Setups, trades, alerts, the watchlist, chart lines and the settings that
-   belong to the person (risk) rather than to the screen travel between the
-   person's devices as one state.
+   belong to the person (risk) rather than to the screen are one state, kept
+   in the person's row of user_state.
 
-   Each sync merges three ways, per record, against the copy both sides
-   last agreed on (K.sbase): a change on either side since then is kept, a
-   record changed on both keeps this device's version, and an edit beats a
-   delete, so nothing typed on one device is lost to the other.
-
-   Until an account is connected everything stays on this device, and
-   queueState/syncState do nothing. */
+   Each sync merges three ways, per record, against the copy this device and
+   the server last agreed on (K.sbase): a change on either side since then is
+   kept, a record changed on both keeps this device's version, and an edit
+   beats a delete, so nothing typed on one device is lost to the other.
+   The write is optimistic (save_state): if another device wrote first, read
+   again, merge again, write again. */
 let SST = { state: 'none', msg: '', at: 0 };      // none | ok | syncing | offline | err
+let SST_RUN = null, SST_AGAIN = false, SST_TIMER = 0;
 
 function localState() {
   return { setups: SETUPS, trades: TRADES, alerts: ALERTS, watchlist: WATCHLIST, lines: LINES,
            draws: DRAWS, mas: MASET, risk: store.get(K.risk, null) };
 }
 
-const J = v => v === undefined ? undefined : JSON.stringify(v);
+/* Canonical JSON: keys sorted at every level. Postgres jsonb does not keep
+   key order, so without this every copy read back from the server would
+   look changed and every sync would write again. */
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === 'object') {
+    const o = {};
+    Object.keys(v).sort().forEach(k => { if (v[k] !== undefined) o[k] = canon(v[k]); });
+    return o;
+  }
+  return v;
+}
+const J = v => v === undefined ? undefined : JSON.stringify(canon(v));
 /* One value, three ways. `first` (no base yet: this device is joining)
    lets the other device's copy win a conflict instead of this one's. */
 function pick3(b, l, r, first) {
@@ -2952,17 +3104,102 @@ function applyState(st) {
   if (TAB === 'chart' && CUR.sym && CANDLES[CUR.sym] && CUR.mode === 'view') drawMain(false);
 }
 
-function queueState() {}
-function syncState() { return Promise.resolve(); }
+const unsynced = () => J(localState()) !== J(store.get(K.sbase, null));
+
+function queueState() {
+  if (!USER) return;
+  clearTimeout(SST_TIMER);
+  SST_TIMER = setTimeout(syncState, 1500);
+}
+
+function syncError(e) {
+  if (isNetErr(e)) return { state: 'offline', msg: '', at: SST.at };
+  if (e && (e.status === 401 || e.code === 'PGRST301' || /jwt/i.test(e.message || '')))
+    return { state: 'err', msg: 'החיבור לחשבון פג. התנתק והתחבר שוב.', at: SST.at };
+  return { state: 'err', msg: 'הסנכרון נכשל. ננסה שוב בעוד דקה.', at: SST.at };
+}
+
+function syncState() {
+  if (!USER || !SB) return Promise.resolve();
+  if (SST_RUN) { SST_AGAIN = true; return SST_RUN; }
+  clearTimeout(SST_TIMER);
+  const run = async () => {
+    for (let tries = 0; tries < 4; tries++) {
+      const { data, error } = await SB.from('user_state').select('state, version').maybeSingle();
+      if (error) throw error;
+      const remote = data ? data.state : null;
+      const version = data ? data.version : 0;
+      const local = localState();
+      const merged = remote ? mergeState(store.get(K.sbase, null), local, remote) : local;
+      if (J(merged) !== J(local)) {
+        // Someone is typing: apply the other device's changes on the next round.
+        if (/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '')) {
+          SST_TIMER = setTimeout(syncState, 5000);
+          return;
+        }
+        applyState(merged);
+      }
+      if (!remote || J(merged) !== J(remote)) {
+        const res = await SB.rpc('save_state', { p_state: merged, p_version: version });
+        if (res.error) throw res.error;
+        if (res.data == null) continue;       // another device wrote first
+      }
+      store.set(K.sbase, merged);
+      SST = { state: 'ok', msg: '', at: Date.now() };
+      return;
+    }
+    throw new Error('conflict');
+  };
+  if (SST.state !== 'ok') { SST = { state: 'syncing', msg: '', at: SST.at }; paintSync(); }
+  SST_RUN = run().catch(e => { SST = syncError(e); })
+    .finally(() => {
+      SST_RUN = null;
+      paintSync();
+      if (SST_AGAIN) { SST_AGAIN = false; queueState(); }
+    });
+  return SST_RUN;
+}
+
+function syncNowBtn(btn) {
+  if (busy(btn, 1500)) return;
+  syncState().then(() => toast(SST.state === 'ok' ? 'מסונכרן'
+    : SST.state === 'offline' ? 'אין חיבור לאינטרנט' : SST.msg || 'הסנכרון נכשל'));
+}
 
 function paintSync() {
   const b = $('#syncBadge');
-  if (!b) return;
-  const map = { none: ['במכשיר בלבד', ''], syncing: ['מסנכרן…', ''], ok: ['מסונכרן', 'ok'],
-                offline: ['אין רשת', 'warn'], err: ['שגיאה', 'err'] };
-  const [txt, c] = map[SST.state] || map.none;
-  b.textContent = txt;
-  b.className = 'badge ' + c;
+  if (b) {
+    const map = { none: ['', ''], syncing: ['מסנכרן…', ''], ok: ['מסונכרן', 'ok'],
+                  offline: ['אין רשת', 'warn'], err: ['שגיאה', 'err'] };
+    const [txt, c] = USER ? (map[SST.state] || map.none) : map.none;
+    b.textContent = txt;
+    b.className = 'badge ' + c;
+  }
+  if ($('#p-settings').classList.contains('on')) renderAccount();
+}
+
+function renderAccount(force) {
+  const box = $('#acctBox');
+  if (!box) return;
+  if (!force && box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;   // mid-typing
+  if (!force && ARMED && box.contains(ARMED.btn)) return;      // between the two taps of a confirmTap
+  if (!USER) { box.innerHTML = ''; return; }
+  const open = !!(box.querySelector('details') || {}).open;
+  const line = SST.state === 'ok' ? 'הנתונים מסונכרנים בין המכשירים שלך' + (SST.at ? ' · ' + stamp(SST.at) : '')
+    : SST.state === 'syncing' ? 'מסנכרן…'
+    : SST.state === 'offline' ? 'אין חיבור לאינטרנט. השינויים נשמרים במכשיר ויסונכרנו כשהרשת תחזור.'
+    : SST.state === 'err' ? '<span class="down">' + esc(SST.msg) + '</span>' : '';
+  box.innerHTML = `<div class="acct-state">${ltr(esc(USER.email))}</div>
+    <p class="hint">${line}</p>
+    <div class="btns"><button class="btn ghost" onclick="syncNowBtn(this)">סנכרן עכשיו</button>
+      <button class="btn text" onclick="signOut(this)">התנתק</button></div>
+    <details class="acct-more"${open ? ' open' : ''}><summary>שינוי סיסמה</summary>
+      <div class="frow"><label class="fld"><span>סיסמה חדשה (לפחות 8 תווים)</span>
+        <input id="newPw" type="password" autocomplete="new-password" dir="ltr"></label></div>
+      <div class="fld-err" id="pwErr"></div>
+      <div class="btns"><button class="btn ghost" onclick="changePassword(this)">שמור סיסמה</button></div>
+    </details>
+    <div class="btns"><button class="btn danger" onclick="deleteAccount(this)">מחק את החשבון וכל הנתונים</button></div>`;
 }
 
 /* ============================================================ navigation */
@@ -3196,8 +3433,7 @@ function boot() {
     $('#q').focus();
   });
   renderMaMenu();
-  paintSync();
-  syncState();
+  initAuth();
   loadQuotes(true);
   startPolling();
   if (SETUPS_OFF) { SETUPS.forEach(s => { s.alert = true; }); saveSetups(); }

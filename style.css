@@ -1198,3 +1198,25 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .pos-pill.up { background: var(--gain-soft); color: var(--gain); }
 .pos-pill.down { background: var(--loss-soft); color: var(--loss); }
 .pos-pill.setup { background: color-mix(in srgb, var(--entry) 12%, transparent); color: var(--entry); }
+
+/* ---------------------------------------------------------------- sign-in */
+.auth {
+  display: none; position: fixed; inset: 0; z-index: 45; background: var(--bg);   /* under the update dialog (50) */
+  align-items: center; justify-content: center; overflow-y: auto;
+  padding: calc(env(safe-area-inset-top) + 24px) 20px calc(env(safe-area-inset-bottom) + 24px);
+}
+.signed-out .auth { display: flex; }
+.signed-out .app, .signed-out .tabbar { visibility: hidden; }
+.auth-card { width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 14px; }
+.auth-ico { width: 76px; height: 76px; border-radius: 18px; align-self: center; }
+.auth h1 { text-align: center; font-size: 1.75rem; font-weight: 800; margin: 0; }
+.auth .hint { text-align: center; margin: 0; }
+.auth .fld-err { margin: 0; text-align: center; }
+.auth .btn { width: 100%; }
+.auth input { font-size: 16px; }   /* below 16px iOS zooms the page on focus */
+
+.acct-state { font-weight: 600; color: var(--ink); margin-bottom: 4px; }
+.acct-more { margin-top: 12px; }
+.acct-more > summary { cursor: pointer; color: var(--primary); font-weight: 600; min-height: 44px;
+  display: flex; align-items: center; list-style: none; }
+.acct-more > summary::-webkit-details-marker { display: none; }
