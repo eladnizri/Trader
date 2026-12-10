@@ -836,8 +836,9 @@ async function notifications(browser, base, storageState) {
 async function workerPush(_browser, base, storageState) {
   const browser = await chromium.launch({ channel: 'chromium' });
   const ctx = await browser.newContext({ viewport: PHONE, storageState });
+  await ctx.addInitScript(withMarketData, BARS);
   await ctx.grantPermissions(['notifications'], { origin: new URL(base).origin });
-  const page = await ctx.newPage();
+  let page = await ctx.newPage();
   const errs = watchErrors(page);
   const cdp = await ctx.newCDPSession(page);
   const regs = [];
@@ -857,6 +858,40 @@ async function workerPush(_browser, base, storageState) {
   const n = shown[0] || {};
   ok(n.title === payload.title && n.body === payload.body && n.tag === payload.tag && n.url === './?s=NVDA' && n.dir === 'rtl',
     'the service worker shows a pushed alert (title, body, tag, link, RTL)');
+
+  // A tap, run through the worker's own code. Without a real tap the browser
+  // refuses focus() and openWindow(), much as the iPhone did with the
+  // message: the link left in Cache Storage must still open the chart.
+  const sw = ctx.serviceWorkers().find(w => w.url().startsWith(base));
+  const sym = () => page.evaluate(() => (document.querySelector('#cSym') || {}).textContent);
+  await synced(page);
+  await tab(page, 'review');
+  await sw.evaluate(() => openFromNotification('./?s=AAPL'));
+  await page.waitForFunction(() => (document.querySelector('#cSym') || {}).textContent === 'AAPL', null, { timeout: 10000 }).catch(() => {});
+  ok(await sym() === 'AAPL' && await page.evaluate(() => TAB) === 'chart',
+    'a tap while the app is open (on another tab) opens the chart');
+  ok(!(await page.evaluate(() => caches.has('swingplus-open'))), 'the stored link is taken once, and its cache removed');
+  // In the background: the message is lost, the app takes the link on its return.
+  await tab(page, 'review');
+  await page.evaluate(() => {   // as if the message never arrived
+    window.E2E_KEEP = [openFromLink, takeOpening];
+    openFromLink = () => {}; takeOpening = async () => {};
+  });
+  await sw.evaluate(() => openFromNotification('./?s=MSFT'));
+  await page.waitForTimeout(500);
+  ok(await sym() !== 'MSFT', '(the message is held back)');
+  await page.evaluate(() => { [openFromLink, takeOpening] = window.E2E_KEEP; });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForTimeout(800);
+  ok(await sym() === 'MSFT', 'a tap while the app is in the background: it opens the chart on return');
+  // Closed: the next start takes the link.
+  await page.close();
+  await sw.evaluate(() => openFromNotification('./?s=AMD'));
+  page = await ctx.newPage();
+  errs.push(...watchErrors(page));
+  await page.goto(base);
+  await page.waitForFunction(() => (document.querySelector('#cSym') || {}).textContent === 'AMD', null, { timeout: 10000 }).catch(() => {});
+  ok(await sym() === 'AMD', 'a tap while the app is closed: it starts on that chart');
   noErrors(errs, 'service worker push');
   await browser.close();
 }

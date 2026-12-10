@@ -3970,12 +3970,25 @@ function renderPush(force) {
   box.innerHTML = `<div class="md-row">${main}${msg}</div>${list}${fh}`;
 }
 
-/* A notification tapped: the service worker sends its link here (or opens
-   the app at it, and boot reads ?s=). */
+/* A notification tapped: the service worker sends its link here, opens
+   the app at it (boot reads ?s=), and leaves it in Cache Storage, which is
+   read whenever the app comes to the front. Whichever arrives first opens
+   the chart; the stored link is taken once, and only while fresh. */
 function openFromLink(url) {
   let sym = null;
   try { sym = new URL(url, location.href).searchParams.get('s'); } catch (e) {}
   if (sym) openSymbol(sym);
+}
+async function takeOpening() {
+  if (!('caches' in window)) return;
+  try {
+    if (!(await caches.has('swingplus-open'))) return;   // open() would create it
+    const r = await (await caches.open('swingplus-open')).match('open');
+    await caches.delete('swingplus-open');
+    if (!r) return;
+    const { url, at } = await r.json();
+    if (Date.now() - at < 5 * 60e3) openFromLink(url);
+  } catch (e) {}
 }
 
 function registerServiceWorker() {
@@ -4004,8 +4017,9 @@ function registerServiceWorker() {
     setInterval(() => reg.update().catch(() => {}), 30 * 60e3);
   }).catch(() => {});
   navigator.serviceWorker.addEventListener('message', e => {
-    if (e.data && e.data.type === 'open') openFromLink(e.data.url);
+    if (e.data && e.data.type === 'open') { takeOpening(); openFromLink(e.data.url); }
   });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) takeOpening(); });
 }
 
 function boot() {
@@ -4057,6 +4071,7 @@ function boot() {
     history.replaceState(history.state, '', location.pathname);
     openSymbol(linked);
   }
+  takeOpening();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

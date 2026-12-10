@@ -9,7 +9,7 @@
  * receives, and a VERSION bumped on every build is a prompt shown for a
  * deploy that changed nothing.
  */
-const VERSION = "f24d8984ff";
+const VERSION = "fd6604ebdb";
 /* The prefix is this app's own. GitHub Pages serves every project of the
    account from one origin, and Cache Storage belongs to the origin, not to
    the worker's scope: the personal app next door sees these caches and this
@@ -19,6 +19,8 @@ const VERSION = "f24d8984ff";
    handler below refills the cache from the network - and nothing else.) */
 const PREFIX = "swingplus-";
 const CACHE = PREFIX + VERSION;
+/* The link of the last tapped notification, until the app takes it (below). */
+const OPENING = PREFIX + "open";
 
 /* Only files that certainly exist. cache.addAll is all-or-nothing: one 404
    fails the install, and a service worker that never installs is invisible -
@@ -60,7 +62,7 @@ self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE).map((k) => caches.delete(k))
+        keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE && k !== OPENING).map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
       /* Broadcast for anything that wants to know which build it is on. The
@@ -123,19 +125,25 @@ self.addEventListener("push", (e) => {
   }));
 });
 
-/* A tap opens the chart it is about: in the app if it is already open
-   (focused, then told which symbol), otherwise in a new window. */
+/* A tap opens the chart it is about. Three ways, because the iPhone does
+   not reliably honour any one of them: the link is left in Cache Storage for
+   the app to take when it comes to the front (or starts); an app already
+   running is also told by message; and a closed one is opened at the link. */
+async function openFromNotification(link) {
+  const url = new URL(link || "./", self.registration.scope).href;
+  try {
+    const c = await caches.open(OPENING);
+    await c.put("open", new Response(JSON.stringify({ url, at: Date.now() }), { headers: { "Content-Type": "application/json" } }));
+  } catch (_e) {}
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const win = all.find((c) => c.url.startsWith(self.registration.scope));
+  if (win) {
+    try { win.postMessage({ type: "open", url }); } catch (_e) {}
+    try { await win.focus(); return; } catch (_e) {}
+  }
+  try { await self.clients.openWindow(url); } catch (_e) {}
+}
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  const url = new URL((e.notification.data && e.notification.data.url) || "./", self.registration.scope).href;
-  e.waitUntil((async () => {
-    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const win = all.find((c) => c.url.startsWith(self.registration.scope));
-    if (win) {
-      await win.focus();
-      win.postMessage({ type: "open", url });
-      return;
-    }
-    await self.clients.openWindow(url);
-  })());
+  e.waitUntil(openFromNotification(e.notification.data && e.notification.data.url));
 });
