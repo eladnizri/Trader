@@ -10,9 +10,16 @@
 //   {"user": "<uuid>"}       one person only (with dry: even with no device)
 //   {"force": true}          run even when the market is closed
 //   {"now": "<ISO time>"}    pretend it is then (dry runs only)
+//   {"vapid": true}          make the Web Push key pair if there is none; answer its public key
+//   {"probe": ["<url>"]}     send a throwaway message to push service URLs and report how they
+//                            answered: checks that Apple, Google and Mozilla accept our signature
 import { createClient } from "npm:@supabase/supabase-js@2.120.0";
 import * as SL from "./logic.js";
 import { cachedBars, finnhub, MarketError, toBars, twelvedata } from "./market.js";
+import { b64u, loadVapid, sendPush, sendToUser, vapidPublic } from "./push.js";
+
+const CONTACT = "https://eladnizri.github.io/Trader/";
+let VAPID: { jwk: JsonWebKey; sub: string } | null = null;
 
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false, autoRefreshToken: false },
@@ -24,10 +31,13 @@ const reply = (status: number, body: unknown) =>
 type Note = { kind: string; s: string; tag: string; url: string; title: string; body: string; set: Record<string, unknown> };
 type Count = { fh?: number; td?: number };
 
-/* Sends one notification to every device the person has. Web Push arrives in
-   stage 5; until then nothing is delivered, so nothing is remembered as sent. */
-async function deliver(_uid: string, _note: Note): Promise<boolean> {
-  return false;
+/* Sends one notification to every device the person has. Delivered if at
+   least one device took it; otherwise it is not remembered, and the next run
+   tries again. */
+async function deliver(uid: string, note: Note): Promise<boolean> {
+  VAPID ||= await loadVapid(db, CONTACT);
+  const r = await sendToUser(db, uid, { title: note.title, body: note.body, tag: note.tag, url: note.url }, VAPID);
+  return r.sent > 0;
 }
 
 /* Runs `fn` over `items`, `n` at a time. */
@@ -149,6 +159,23 @@ Deno.serve(async (req) => {
 
   let body: any = {};
   try { body = await req.json(); } catch (_e) { body = {}; }
+  if (body.vapid === true) {
+    const v = await loadVapid(db, CONTACT);
+    return reply(200, { publicKey: vapidPublic(v.jwk) });
+  }
+  if (Array.isArray(body.probe)) {
+    const v = await loadVapid(db, CONTACT);
+    const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const p256dh = b64u(await crypto.subtle.exportKey("raw", kp.publicKey));
+    const auth = b64u(crypto.getRandomValues(new Uint8Array(16)));
+    const out = [];
+    for (const endpoint of body.probe.slice(0, 5)) {
+      const r = await sendPush({ endpoint: String(endpoint), p256dh, auth }, { title: "probe" }, v, { ttl: 0 });
+      out.push({ host: new URL(String(endpoint)).host, status: r.status, reason: r.reason });
+    }
+    return reply(200, { probe: out });
+  }
+
   const dry = body.dry === true, force = body.force === true;
   const now = dry && body.now ? Date.parse(body.now) : Date.now();
   if (!isFinite(now)) return reply(400, { error: "bad now" });

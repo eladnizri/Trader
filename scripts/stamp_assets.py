@@ -21,7 +21,11 @@ ASSETS = ["app.js", "style.css", "shared/logic.js"]
 # Supabase deploys a function's own folder only, so the shared logic is copied
 # into each function that imports it. The copy is never edited by hand:
 # tests/logic.test.mjs fails if it differs from shared/logic.js.
-SHARED = {"shared/logic.js": ["supabase/functions/check-alerts/logic.js"]}
+SHARED = {
+    "shared/logic.js": ["supabase/functions/check-alerts/logic.js"],
+    "shared/push.js": ["supabase/functions/check-alerts/push.js",
+                       "supabase/functions/push-test/push.js"],
+}
 
 
 def copy_shared():

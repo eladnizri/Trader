@@ -37,6 +37,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const args = process.argv.slice(2);
@@ -660,12 +661,222 @@ async function marketDataLive(browser, base, storageState) {
   await ctx.close();
 }
 
+/* ---------------------------------------------------------------- 5: notifications */
+/* A stand-in for the browser's push service: the app talks to it exactly as
+   to PushManager, and the subscription it hands out has real-looking keys,
+   so the server accepts it. State lives in localStorage to survive reloads. */
+function fakeKeys(tag) {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  return { endpoint: 'https://fcm.googleapis.com/fcm/send/swingplus-e2e-' + tag + '-' + crypto.randomBytes(6).toString('hex'),
+           p256dh: ecdh.getPublicKey().toString('base64url'), auth: crypto.randomBytes(16).toString('base64url') };
+}
+const withFakePush = cfg => {
+  const S = () => JSON.parse(localStorage.getItem('e2e_push') || 'null') ||
+    { perm: cfg.perm, sub: false, subscribed: 0, unsubscribed: 0, keyLen: 0 };
+  const put = s => localStorage.setItem('e2e_push', JSON.stringify(s));
+  const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '=='.slice(0, (4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+  const sub = () => ({
+    endpoint: cfg.keys.endpoint,
+    options: { applicationServerKey: S().key ? b64(S().key).buffer : null },
+    toJSON: () => ({ endpoint: cfg.keys.endpoint, keys: { p256dh: cfg.keys.p256dh, auth: cfg.keys.auth } }),
+    unsubscribe: async () => { const s = S(); s.sub = false; s.unsubscribed++; put(s); return true; }
+  });
+  window.MU_TEST_PUSH = {
+    support: () => cfg.support,
+    permission: () => S().perm,
+    request: async () => { const s = S(); if (s.perm === 'default') s.perm = cfg.answer; put(s); return s.perm; },
+    reg: { pushManager: {
+      getSubscription: async () => S().sub ? sub() : null,
+      subscribe: async o => {
+        const s = S(); const k = new Uint8Array(o.applicationServerKey);
+        s.sub = true; s.subscribed++; s.keyLen = k.length;
+        s.key = btoa(String.fromCharCode(...k)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        put(s); return sub();
+      } } }
+  };
+};
+const pushState = page => page.evaluate(() => JSON.parse(localStorage.getItem('e2e_push') || 'null'));
+const myRows = page => page.evaluate(async () => {
+  const { data } = await SB.from('push_subs').select('id, endpoint, ua, fail_count'); return data || [];
+});
+const clearRows = page => page.evaluate(async () => { await SB.from('push_subs').delete().gte('id', 0); });
+const badge = page => page.$eval('#pushBox .md-h .badge', e => e.textContent).catch(() => '');
+
+async function notifications(browser, base, storageState) {
+  const keys = fakeKeys('a');
+  const open = async (cfg, { url = base, data = false } = {}) => {
+    const ctx = await browser.newContext({ viewport: PHONE, storageState, hasTouch: true, isMobile: true, locale: 'he-IL' });
+    await ctx.addInitScript(withFakePush, { keys, perm: 'default', answer: 'granted', support: 'ok', ...cfg });
+    if (data) await ctx.addInitScript(withMarketData, BARS);
+    const page = await ctx.newPage();
+    const errs = watchErrors(page);
+    await page.goto(url);
+    await page.waitForSelector('.tab[data-tab="chart"]');
+    await synced(page);
+    return { ctx, page, errs };
+  };
+  const settings = async page => {
+    await tab(page, 'settings');
+    await page.waitForFunction(() => PUSH.devices !== null, null, { timeout: 10000 });
+    await page.evaluate(() => renderPush(true));
+    await page.locator('#pushBox').scrollIntoViewIfNeeded();
+  };
+
+  // Off, then on.
+  let { ctx, page, errs } = await open({});
+  await clearRows(page);
+  await page.evaluate(() => { localStorage.removeItem('mu_push'); return loadDevices(); });
+  await settings(page);
+  ok(await badge(page) === 'כבוי' && await page.isVisible('#pushBox button:has-text("הפעל התראות")'),
+    'notifications start off, with a "turn on" button');
+  await shot(page, 'push-off');
+  await page.click('#pushBox button:has-text("הפעל התראות")');
+  await page.waitForFunction(() => /מופעל/.test(document.querySelector('#pushBox').textContent), null, { timeout: 10000 });
+  let st = await pushState(page), rows = await myRows(page);
+  ok(st.subscribed === 1 && st.keyLen === 65, 'subscribes once, with the server\'s 65-byte public key');
+  ok(rows.length === 1 && rows[0].endpoint === keys.endpoint, 'the device is saved on the server for this account');
+  ok(await page.evaluate(() => JSON.parse(localStorage.getItem('mu_push'))) === keys.endpoint, 'this device remembers its endpoint (mu_push)');
+  await shot(page, 'push-on');
+  await ctx.close();
+
+  // A new launch keeps it on without asking again, and does not duplicate the row.
+  ({ ctx, page, errs } = await open({}));
+  await page.evaluate(() => localStorage.setItem('e2e_push', JSON.stringify({ perm: 'granted', sub: true, subscribed: 1, unsubscribed: 0 })));
+  await page.reload();
+  await page.waitForSelector('.tab[data-tab="chart"]');
+  await synced(page);
+  await settings(page);
+  rows = await myRows(page);
+  ok(await badge(page) === 'מופעל' && rows.length === 1, 'still on after a relaunch, one row on the server');
+
+  // The test button goes through the real push-test function and the real
+  // push service. The endpoint is made up, so the service refuses it: the
+  // app must say so plainly and forget the device.
+  await page.click('#pushBox button:has-text("שלח התראת בדיקה")');
+  await page.waitForSelector('#pushBox .push-msg', { timeout: 20000 });
+  const msg = await page.textContent('#pushBox .push-msg');
+  ok(!/השליחה נכשלה/.test(msg), 'push-test answered (' + msg.trim() + ')');
+  if (/לא רשום/.test(msg)) {
+    ok((await myRows(page)).length === 0 && await badge(page) === 'כבוי', 'a device the push service no longer knows is dropped');
+  }
+  await shot(page, 'push-test');
+  noErrors(errs.filter(e => !/push-test/.test(e)), 'notifications: turn on and test');
+  await ctx.close();
+
+  // Turn off: two taps, the browser and the server both forget it.
+  ({ ctx, page, errs } = await open({}));
+  await page.evaluate(() => localStorage.setItem('e2e_push', JSON.stringify({ perm: 'granted', sub: false, subscribed: 0, unsubscribed: 0 })));
+  await settings(page);
+  if (await badge(page) !== 'מופעל') {
+    await page.click('#pushBox button:has-text("הפעל התראות")');
+    await page.waitForFunction(() => /מופעל/.test(document.querySelector('#pushBox').textContent), null, { timeout: 10000 });
+  }
+  await page.click('#pushBox button:has-text("כבה")');
+  ok(await page.isVisible('#pushBox button:has-text("לכבות? לחץ שוב")'), 'turning off asks for a second tap');
+  ok((await myRows(page)).length === 1, 'one tap changes nothing');
+  await page.click('#pushBox button:has-text("לכבות? לחץ שוב")');
+  await page.waitForFunction(() => /כבוי/.test(document.querySelector('#pushBox .md-h').textContent), null, { timeout: 10000 });
+  st = await pushState(page);
+  ok(st.unsubscribed === 1 && (await myRows(page)).length === 0 && !(await page.evaluate(() => localStorage.getItem('mu_push'))),
+    'turned off: unsubscribed, removed from the server and from this device');
+
+  // Another device of the same account shows in the list, and can be removed.
+  const other = fakeKeys('other');
+  await page.evaluate(k => SB.rpc('save_push_sub', { p_endpoint: k.endpoint, p_p256dh: k.p256dh, p_auth: k.auth, p_ua: 'iPhone · מסך הבית' }), other);
+  await page.evaluate(() => loadDevices());
+  await settings(page);
+  ok(/iPhone · מסך הבית/.test(await page.textContent('#pushBox .devs')), 'other devices are listed by name');
+  await shot(page, 'push-devices');
+  await page.click('#pushBox .devs button:has-text("הסר")');
+  await page.click('#pushBox .devs button:has-text("להסיר? לחץ שוב")');
+  await page.waitForFunction(() => !document.querySelector('#pushBox .devs'), null, { timeout: 10000 });
+  ok((await myRows(page)).length === 0, 'removing another device deletes it on the server');
+  // A malformed subscription is refused by the server.
+  const bad = await page.evaluate(() => SB.rpc('save_push_sub', { p_endpoint: 'http://x', p_p256dh: 'a', p_auth: 'b', p_ua: '' }).then(r => !!r.error));
+  ok(bad, 'the server refuses a malformed subscription');
+  noErrors(errs.filter(e => !/save_push_sub/.test(e) || !/400/.test(e)), 'notifications: turn off and devices');
+  await ctx.close();
+
+  // Blocked, iPhone outside the home screen, and no support at all.
+  for (const [cfg, want, re, name] of [
+    [{ perm: 'denied' }, 'חסום', /המנעול/, 'push-denied'],
+    [{ support: 'install' }, 'צריך להוסיף למסך הבית', /הוסף למסך הבית/, 'push-install'],
+    [{ support: 'none' }, 'לא נתמך', /לא תומך/, 'push-none']]) {
+    ({ ctx, page, errs } = await open(cfg));
+    await settings(page);
+    ok(await badge(page) === want && re.test(await page.textContent('#pushBox')), `"${want}" is explained`);
+    await shot(page, name);
+    noErrors(errs, 'notifications: ' + want);
+    await ctx.close();
+  }
+
+  // A tapped notification opens its chart: by link (?s=) on a cold start,
+  // or by message from the service worker when the app is already open.
+  // (The first visit reloads once when the worker takes over; a tapped
+  // notification finds the worker already in charge, so start from there.)
+  ({ ctx, page, errs } = await open({}, { data: true }));
+  await untilControlled(page);
+  await page.goto(base + '?s=nvda');
+  await page.waitForSelector('#chart canvas');
+  ok(await page.$eval('#cSym', e => e.textContent) === 'NVDA' && !/\?s=/.test(page.url()), '?s=NVDA opens the NVDA chart and cleans the address');
+  await tab(page, 'settings');
+  await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'open', url: location.href + '?s=AAPL' } })));
+  await page.waitForFunction(() => document.querySelector('#cSym') && document.querySelector('#cSym').textContent === 'AAPL', null, { timeout: 10000 });
+  ok(true, 'a message from the service worker opens AAPL');
+  noErrors(errs, 'notifications: links');
+  await clearRows(page);
+  await ctx.close();
+}
+
+/* The service worker itself: a push from the server becomes a notification
+   with the alert's title, body, tag and link. Chromium's DevTools protocol
+   delivers the push, as the push service would. The old headless mode
+   refuses every notification, so this one runs in the full browser. */
+async function workerPush(_browser, base, storageState) {
+  const browser = await chromium.launch({ channel: 'chromium' });
+  const ctx = await browser.newContext({ viewport: PHONE, storageState });
+  await ctx.grantPermissions(['notifications'], { origin: new URL(base).origin });
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  const cdp = await ctx.newCDPSession(page);
+  const regs = [];
+  cdp.on('ServiceWorker.workerRegistrationUpdated', e => regs.push(...e.registrations));
+  await cdp.send('ServiceWorker.enable');
+  await page.goto(base);
+  await untilControlled(page);
+  const reg = regs.find(r => r.scopeURL === base && !r.isDeleted);
+  const payload = { title: 'NVDA · כניסה', body: 'NVDA הגיעה ל-$130.00 (כניסה)', tag: 'e2e-tag', url: './?s=NVDA' };
+  await cdp.send('ServiceWorker.deliverPushMessage', { origin: new URL(base).origin, registrationId: reg.registrationId, data: JSON.stringify(payload) });
+  let shown = [];
+  for (let i = 0; i < 20 && !shown.length; i++) {
+    await page.waitForTimeout(250);
+    shown = await page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications())
+      .map(n => ({ title: n.title, body: n.body, tag: n.tag, url: n.data && n.data.url, dir: n.dir })));
+  }
+  const n = shown[0] || {};
+  ok(n.title === payload.title && n.body === payload.body && n.tag === payload.tag && n.url === './?s=NVDA' && n.dir === 'rtl',
+    'the service worker shows a pushed alert (title, body, tag, link, RTL)');
+  noErrors(errs, 'service worker push');
+  await browser.close();
+}
+
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const origin = 'http://localhost:' + server.address().port;
   const base = origin + '/Trader/';
   const browser = await chromium.launch();
   try {
+    const ONLY = arg('--only');
+    if (ONLY) {
+      const ctx = await browser.newContext({ viewport: PHONE });
+      const page = await ctx.newPage();
+      await page.goto(base);
+      await signIn(page, USERS.a);
+      const storageState = await ctx.storageState();
+      await ctx.close();
+      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens })[name](browser, base, storageState); }
+    } else {
     console.log('Sign-in screen'); await signInScreen(browser, base);
     await signUpFlow(browser, base);
 
@@ -693,6 +904,9 @@ async function marketDataLive(browser, base, storageState) {
     console.log('Market data'); await marketDataErrors(browser, base, storageState);
     if (LIVE) await marketDataLive(browser, base, storageState);
     else console.log('  - live providers: skipped (no --live)');
+    console.log('Notifications'); await notifications(browser, base, storageState);
+    console.log('Service worker push'); await workerPush(browser, base, storageState);
+    }
   } finally {
     await browser.close();
     server.close();

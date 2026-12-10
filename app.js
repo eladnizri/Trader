@@ -23,7 +23,7 @@ const K = {
   // agreed with the server.
   auth: 'mu_auth', uid: 'mu_uid', sbase: 'mu_sbase',
   // Market data: the person's keys, the Twelve Data budget, and small caches.
-  mdkeys: 'mu_mdkeys', tdb: 'mu_tdb', er: 'mu_er', logos: 'mu_logos',
+  mdkeys: 'mu_mdkeys', tdb: 'mu_tdb', er: 'mu_er', logos: 'mu_logos', push: 'mu_push',
   mas: 'mu_mas', draws: 'mu_draws'
 };
 
@@ -35,6 +35,9 @@ const store = {
   set(k, v) {
     try { localStorage.setItem(k, JSON.stringify(v)); }
     catch (e) { toast('אין מקום לשמור במכשיר'); }
+  },
+  remove(k) {
+    try { localStorage.removeItem(k); } catch (e) {}
   }
 };
 
@@ -165,8 +168,6 @@ function saveDraws() { store.set(K.draws, DRAWS); queueState(); }
 const MA_DEFAULT = { on: ['e21', 's50', 's200'], hi: [] };
 let MASET = store.get(K.mas, MA_DEFAULT);
 function changed() { queueState(); paintDot(); }
-/* Whether alerts reach this person when the app is closed. */
-function alertsOn() { return false; }
 
 function riskCfg() {
   const r = store.get(K.risk, {}) || {};
@@ -3146,6 +3147,7 @@ function renderSettings() {
   document.querySelectorAll('#themeSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === th));
   renderAccount();
   renderMd();
+  renderPush();
   const v = /[?&]v=([0-9a-f]+)/.exec(($('script[src*="app.js"]') || {}).src || '');
   $('#about').innerHTML = 'גרסה ' + (v ? v[1].slice(0, 7) : 'פיתוח') +
     ' · גרפים: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener">TradingView Lightweight Charts</a>';
@@ -3291,6 +3293,7 @@ function onSignedIn(user) {
   paintSync();
   syncState();
   pullMarketKeys();
+  syncPush();
 }
 
 /* The server holds the person's market-data keys (encrypted), so a new
@@ -3327,7 +3330,7 @@ function marketDataChanged() {
    the chart range and the RSI toggle. */
 function clearLocal() {
   [K.setups, K.trades, K.alerts, K.lines, K.draws, K.watchlist, K.recent, K.mas, K.risk, K.sbase, K.uid,
-   K.mdkeys, K.tdb, K.er, K.logos]
+   K.mdkeys, K.tdb, K.er, K.logos, K.push]
     .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
   IDB.drop();
 }
@@ -3339,6 +3342,12 @@ async function signOut(btn) {
   if (unsynced()) {
     toast('יש שינויים שעוד לא נשמרו בחשבון. התחבר לאינטרנט ונסה שוב');
     return;
+  }
+  // This device stops receiving this person's alerts.
+  const ep = myEndpoint();
+  if (ep) {
+    try { await sbClient().from('push_subs').delete().eq('endpoint', ep); } catch (e) {}
+    try { const sub = await (await pushReg()).pushManager.getSubscription(); if (sub) await sub.unsubscribe(); } catch (e) {}
   }
   USER = null;
   try { await sbClient().auth.signOut({ scope: 'local' }); } catch (e) {}
@@ -3759,6 +3768,216 @@ function checkForUpdate() {
   }).catch(() => {});
 }
 
+/* ================================================================= notifications
+   Web Push. The server (check-alerts) decides what fired and sends it to
+   every device the person registered here; the service worker shows it.
+   VAPID_PUBLIC is the public half of the signing key kept in Supabase Vault
+   (public.vapid_public_key() answers the current one). */
+const VAPID_PUBLIC = 'BEYQUyo5kv2ohd49dYVvTLrzSiqAhSM2dEs2BE2Dhy9MPUvy2rIfGs4xuHL_En5DWKtUN7p9cDuarjUSFAajVvU';
+const PUSH = { devices: null, msg: '', ok: false };
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+/* 'ok', 'install' (an iPhone outside the home screen) or 'none'. */
+function pushSupport() {
+  if (window.MU_TEST_PUSH) return window.MU_TEST_PUSH.support();
+  if (IS_IOS && !standalone()) return 'install';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'none';
+  return 'ok';
+}
+const pushPerm = () => window.MU_TEST_PUSH ? window.MU_TEST_PUSH.permission() : Notification.permission;
+const pushReg = () => window.MU_TEST_PUSH ? Promise.resolve(window.MU_TEST_PUSH.reg) : navigator.serviceWorker.ready;
+const myEndpoint = () => store.get(K.push, '') || '';
+
+function vapidBytes() {
+  const s = VAPID_PUBLIC.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(s + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+}
+function sameServerKey(sub) {
+  const k = sub && sub.options && sub.options.applicationServerKey;
+  if (!k) return true;   // the browser does not say; assume it is ours
+  const a = new Uint8Array(k), b = vapidBytes();
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+/* A short name for this device, so the list in settings is readable. */
+function deviceName() {
+  const ua = navigator.userAgent;
+  const dev = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) || (IS_IOS && !/iPhone/.test(ua)) ? 'iPad'
+    : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'מכשיר';
+  const br = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) && !/Edg\//.test(ua) ? 'Chrome'
+    : /Safari\//.test(ua) ? 'Safari' : '';
+  return dev + (br && !(IS_IOS && standalone()) ? ' · ' + br : IS_IOS && standalone() ? ' · מסך הבית' : '');
+}
+
+async function savePushSub(sub) {
+  const j = sub.toJSON();
+  const { error } = await sbClient().rpc('save_push_sub', {
+    p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_ua: deviceName()
+  });
+  if (error) throw error;
+  const old = myEndpoint();
+  if (old && old !== j.endpoint) await sbClient().from('push_subs').delete().eq('endpoint', old);
+  store.set(K.push, j.endpoint);
+}
+
+/* "Turn on": the permission prompt must come straight from the tap. */
+async function pushOn(btn) {
+  if (busy(btn, 4000)) return;
+  PUSH.msg = '';
+  let perm = pushPerm();
+  try {
+    if (perm !== 'granted') perm = window.MU_TEST_PUSH ? await window.MU_TEST_PUSH.request() : await Notification.requestPermission();
+  } catch (e) { perm = 'default'; }
+  if (perm !== 'granted') {
+    PUSH.msg = perm === 'denied' ? '' : 'ההתראות לא אושרו. לחץ שוב ובחר "אפשר".';
+    renderPush(true);
+    return;
+  }
+  btn.textContent = 'מפעיל…';
+  try {
+    const reg = await pushReg();
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && !sameServerKey(sub)) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidBytes() });
+    await savePushSub(sub);
+    PUSH.ok = true;
+    PUSH.msg = '';
+    haptic(12);
+    toast('ההתראות הופעלו במכשיר הזה');
+  } catch (e) {
+    PUSH.msg = isNetErr(e) ? 'אין חיבור לאינטרנט. נסה שוב כשיש רשת.' : 'לא הצלחתי להפעיל התראות. נסה שוב.';
+  }
+  await loadDevices();
+  renderPush(true);
+}
+
+/* "Turn off" on this device: the browser forgets the subscription, the
+   server forgets the device. */
+async function pushOff(btn) {
+  if (!confirmTap(btn, 'לכבות? לחץ שוב')) return;
+  if (busy(btn, 4000)) return;
+  try {
+    const reg = await pushReg();
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) await sub.unsubscribe();
+  } catch (e) {}
+  const ep = myEndpoint();
+  if (ep) { try { await sbClient().from('push_subs').delete().eq('endpoint', ep); } catch (e) {} }
+  store.remove(K.push);
+  PUSH.ok = false;
+  await loadDevices();
+  renderPush(true);
+  toast('ההתראות כובו במכשיר הזה');
+}
+
+/* Another device, from the list. */
+async function pushForget(btn, id) {
+  if (!confirmTap(btn, 'להסיר? לחץ שוב')) return;
+  if (busy(btn, 3000)) return;
+  try { await sbClient().from('push_subs').delete().eq('id', id); } catch (e) {}
+  await loadDevices();
+  renderPush(true);
+}
+
+async function pushTest(btn) {
+  if (busy(btn, 6000)) return;
+  btn.textContent = 'שולח…';
+  PUSH.msg = '';
+  let data = null, error = null;
+  try { ({ data, error } = await sbClient().functions.invoke('push-test', { method: 'POST', body: { endpoint: myEndpoint() } })); }
+  catch (e) { error = e; }
+  if (error) PUSH.msg = isNetErr(error) ? 'אין חיבור לאינטרנט. נסה שוב.' : 'השליחה נכשלה. נסה שוב בעוד רגע.';
+  else if (data && data.sent) PUSH.msg = 'נשלחה התראת בדיקה. היא אמורה להופיע תוך כמה שניות.';
+  else if (data && data.gone) { store.remove(K.push); PUSH.ok = false; PUSH.msg = 'המכשיר כבר לא רשום אצל ספק ההתראות. הפעל שוב.'; }
+  else if (data && !data.devices) { store.remove(K.push); PUSH.ok = false; PUSH.msg = 'המכשיר הזה לא רשום. הפעל התראות שוב.'; }
+  else {
+    const st = data && data.results && data.results[0] ? data.results[0].status : '';
+    PUSH.msg = 'ספק ההתראות לא קיבל את ההודעה' + (st ? ' (' + st + ')' : '') + '. נסה שוב מאוחר יותר.';
+  }
+  await loadDevices();
+  renderPush(true);
+}
+
+async function loadDevices() {
+  if (!USER || !SB) return;
+  try {
+    const { data, error } = await sbClient().from('push_subs')
+      .select('id, endpoint, ua, created_at, last_ok_at, fail_count').order('created_at');
+    if (!error) PUSH.devices = data || [];
+  } catch (e) {}
+}
+
+/* Every launch: if notifications are allowed here, make sure the server has
+   this device's current subscription (it can change or vanish). */
+async function syncPush() {
+  if (!USER || pushSupport() !== 'ok' || pushPerm() !== 'granted') { loadDevices().then(() => renderPush()); return; }
+  try {
+    const reg = await pushReg();
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && !sameServerKey(sub)) { await sub.unsubscribe(); sub = null; }
+    if (!sub && myEndpoint()) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidBytes() });
+    if (sub) { await savePushSub(sub); PUSH.ok = true; }
+    else PUSH.ok = false;
+  } catch (e) {}
+  await loadDevices();
+  renderPush();
+}
+
+function alertsOn() { return !!myEndpoint() || !!(PUSH.devices && PUSH.devices.length); }
+
+function renderPush(force) {
+  const box = $('#pushBox');
+  if (!box) return;
+  if (!force && ARMED && box.contains(ARMED.btn)) return;
+  const sup = pushSupport(), perm = sup === 'ok' ? pushPerm() : 'default';
+  const on = sup === 'ok' && perm === 'granted' && !!myEndpoint();
+  let main;
+  if (sup === 'install') {
+    main = `<div class="md-h"><b>המכשיר הזה</b><span class="badge warn">צריך להוסיף למסך הבית</span></div>
+      <p class="hint">באייפון ההתראות עובדות רק כשסווינג פלוס פתוחה מהאייקון במסך הבית:</p>
+      <ol class="hint md-steps"><li>בספארי, הקש על ${ltr('⋯')} או על כפתור השיתוף, ואז על "שתף".</li>
+        <li>בחר "הוסף למסך הבית", השאר את "פתח כאפליקציית רשת" מסומן, והקש "הוסף".</li>
+        <li>פתח את סווינג פלוס מהאייקון החדש, היכנס לחשבון וחזור לכאן.</li></ol>`;
+  } else if (sup === 'none') {
+    main = `<div class="md-h"><b>המכשיר הזה</b><span class="badge warn">לא נתמך</span></div>
+      <p class="hint">הדפדפן הזה לא תומך בהתראות. נסה Chrome, Edge, Firefox או Safari מעודכן.</p>`;
+  } else if (perm === 'denied') {
+    main = `<div class="md-h"><b>המכשיר הזה</b><span class="badge warn">חסום</span></div>
+      <p class="hint">ההתראות חסומות בהגדרות. ${IS_IOS
+        ? 'באייפון: הגדרות ← התראות ← סווינג פלוס ← "אפשר התראות", וחזור לכאן.'
+        : 'לחץ על סמל המנעול ליד כתובת האתר, אפשר התראות ורענן את הדף.'}</p>`;
+  } else if (on) {
+    main = `<div class="md-h"><b>המכשיר הזה</b><span class="badge ok">מופעל</span></div>
+      <p class="hint">התראות יגיעו גם כשהאפליקציה סגורה.</p>
+      <div class="btns"><button class="btn" onclick="pushTest(this)">שלח התראת בדיקה</button>
+        <button class="btn text" onclick="pushOff(this)">כבה</button></div>`;
+  } else {
+    main = `<div class="md-h"><b>המכשיר הזה</b><span class="badge warn">כבוי</span></div>
+      <p class="hint">קבל התראה כשמניה מגיעה לכניסה, לסטופ או ליעד, לפני דוחות, וסיכום יומי ב-17:00.</p>
+      <div class="btns"><button class="btn" onclick="pushOn(this)">הפעל התראות</button></div>`;
+  }
+  const msg = PUSH.msg ? `<p class="hint push-msg" role="status">${esc(PUSH.msg)}</p>` : '';
+  const others = (PUSH.devices || []).filter(d => d.endpoint !== myEndpoint() || !on);
+  const list = others.length ? `<div class="md-row"><div class="md-h"><b>מכשירים נוספים</b></div>
+      <ul class="devs">${others.map(d => {
+        const st = d.fail_count > 0 ? '<span class="badge warn">' + d.fail_count + ' כשלונות</span>'
+          : d.last_ok_at ? '<span class="badge ok">עובד</span>' : '<span class="badge">רשום</span>';
+        const when = d.last_ok_at ? 'התראה אחרונה ' + ltr(heDate(d.last_ok_at.slice(0, 10))) : 'נרשם ' + ltr(heDate(d.created_at.slice(0, 10)));
+        return `<li><span class="dev-n">${esc(d.ua || 'מכשיר')}</span>${st}<span class="hint">${when}</span>
+          <button class="btn text" onclick="pushForget(this, ${+d.id})">הסר</button></li>`;
+      }).join('')}</ul></div>` : '';
+  const fh = mdKeys().fh ? '' : '<p class="hint">ההתראות נבדקות בשרת עם מפתח ה-Finnhub שלך. חבר אותו ב"נתוני שוק" למעלה.</p>';
+  box.innerHTML = `<div class="md-row">${main}${msg}</div>${list}${fh}`;
+}
+
+/* A notification tapped: the service worker sends its link here (or opens
+   the app at it, and boot reads ?s=). */
+function openFromLink(url) {
+  let sym = null;
+  try { sym = new URL(url, location.href).searchParams.get('s'); } catch (e) {}
+  if (sym) openSymbol(sym);
+}
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
   navigator.serviceWorker.register('sw.js').then(reg => {
@@ -3784,6 +4003,9 @@ function registerServiceWorker() {
     });
     setInterval(() => reg.update().catch(() => {}), 30 * 60e3);
   }).catch(() => {});
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data && e.data.type === 'open') openFromLink(e.data.url);
+  });
 }
 
 function boot() {
@@ -3829,6 +4051,12 @@ function boot() {
   loadQuotes(true);
   startPolling();
   if (SETUPS_OFF) { SETUPS.forEach(s => { s.alert = true; }); saveSetups(); }
+  // Opened from a notification: ?s=NVDA shows that chart.
+  const linked = new URLSearchParams(location.search).get('s');
+  if (linked) {
+    history.replaceState(history.state, '', location.pathname);
+    openSymbol(linked);
+  }
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

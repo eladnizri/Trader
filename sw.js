@@ -9,7 +9,7 @@
  * receives, and a VERSION bumped on every build is a prompt shown for a
  * deploy that changed nothing.
  */
-const VERSION = "6fe0baddf5";
+const VERSION = "f24d8984ff";
 /* The prefix is this app's own. GitHub Pages serves every project of the
    account from one origin, and Cache Storage belongs to the origin, not to
    the worker's scope: the personal app next door sees these caches and this
@@ -105,4 +105,37 @@ self.addEventListener("fetch", (e) => {
               : undefined))
       )
   );
+});
+
+/* Web Push: the alert server's messages ({title, body, tag, url}). One tag
+   per alert, so a repeat replaces the earlier one instead of stacking. */
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (_e) { d = { body: e.data ? e.data.text() : "" }; }
+  e.waitUntil(self.registration.showNotification(d.title || "סווינג פלוס", {
+    body: d.body || "",
+    tag: d.tag || undefined,
+    icon: "icons/icon-192.png",
+    badge: "icons/icon-192.png",
+    lang: "he",
+    dir: "rtl",
+    data: { url: d.url || "./" },
+  }));
+});
+
+/* A tap opens the chart it is about: in the app if it is already open
+   (focused, then told which symbol), otherwise in a new window. */
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const url = new URL((e.notification.data && e.notification.data.url) || "./", self.registration.scope).href;
+  e.waitUntil((async () => {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const win = all.find((c) => c.url.startsWith(self.registration.scope));
+    if (win) {
+      await win.focus();
+      win.postMessage({ type: "open", url });
+      return;
+    }
+    await self.clients.openWindow(url);
+  })());
 });
