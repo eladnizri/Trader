@@ -3000,9 +3000,11 @@ async function deleteAccount(btn) {
     renderAccount(true);
     return;
   }
+  // The account, and with it the session, no longer exists on the server:
+  // drop the session here only, without asking the server to end it.
   USER = null;
-  try { await sbClient().auth.signOut({ scope: 'local' }); } catch (e) {}
   clearLocal();
+  try { localStorage.removeItem(K.auth); } catch (e) {}
   location.reload();
 }
 

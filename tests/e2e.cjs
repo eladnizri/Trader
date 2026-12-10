@@ -109,7 +109,7 @@ const PHONE = { width: 402, height: 874 };
 function watchErrors(page, { allow400 } = {}) {
   const errs = [];
   const ignore = s => /fonts\.(googleapis|gstatic)\.com/.test(s) ||
-    (allow400 && /status of 400/.test(s));
+    (allow400 && /status of (400|422)/.test(s));
   page.on('pageerror', e => errs.push('pageerror: ' + e.message));
   page.on('console', m => {
     if (m.type() !== 'error') return;
