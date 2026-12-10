@@ -3884,10 +3884,10 @@ async function pushTest(btn) {
   btn.textContent = 'שולח…';
   PUSH.msg = '';
   let data = null, error = null;
-  try { ({ data, error } = await sbClient().functions.invoke('push-test', { method: 'POST', body: { endpoint: myEndpoint() } })); }
+  try { ({ data, error } = await sbClient().functions.invoke('push-test', { method: 'POST', body: { endpoint: myEndpoint(), symbol: CUR.sym || WATCHLIST[0] || 'SPY' } })); }
   catch (e) { error = e; }
   if (error) PUSH.msg = isNetErr(error) ? 'אין חיבור לאינטרנט. נסה שוב.' : 'השליחה נכשלה. נסה שוב בעוד רגע.';
-  else if (data && data.sent) PUSH.msg = 'נשלחה התראת בדיקה. היא אמורה להופיע תוך כמה שניות.';
+  else if (data && data.sent) PUSH.msg = 'נשלחה התראת בדיקה. היא אמורה להופיע תוך כמה שניות, ולחיצה עליה פותחת גרף.';
   else if (data && data.gone) { store.remove(K.push); PUSH.ok = false; PUSH.msg = 'המכשיר כבר לא רשום אצל ספק ההתראות. הפעל שוב.'; }
   else if (data && !data.devices) { store.remove(K.push); PUSH.ok = false; PUSH.msg = 'המכשיר הזה לא רשום. הפעל התראות שוב.'; }
   else {

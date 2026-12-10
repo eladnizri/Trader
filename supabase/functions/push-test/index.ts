@@ -37,13 +37,16 @@ Deno.serve(async (req) => {
   let body: any = {};
   try { body = await req.json(); } catch (_e) { body = {}; }
   const endpoint = typeof body.endpoint === "string" ? body.endpoint : undefined;
+  // A symbol makes the test open that chart when tapped, as a real alert does.
+  const sym = typeof body.symbol === "string" && /^[A-Z0-9.\-]{1,12}$/.test(body.symbol) ? body.symbol : "";
 
   const vapid = await loadVapid(db, CONTACT);
   const out = await sendToUser(db, data.user.id, {
     title: "סווינג פלוס",
-    body: "התראת בדיקה: ההתראות מגיעות למכשיר הזה.",
+    body: sym ? `התראת בדיקה: ההתראות מגיעות למכשיר הזה. לחיצה כאן פותחת את הגרף של ${sym}.`
+      : "התראת בדיקה: ההתראות מגיעות למכשיר הזה.",
     tag: "test",
-    url: "./",
+    url: sym ? "./?s=" + sym : "./",
   }, vapid, endpoint);
   console.log("push-test", JSON.stringify({ devices: out.devices, sent: out.sent, failed: out.failed, gone: out.gone,
     statuses: out.results.map((r: any) => r.status) }));
