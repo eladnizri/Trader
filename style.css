@@ -768,7 +768,7 @@ button { cursor: pointer; }
 
 /* ---------------------------------------------------------------- toast & modal */
 .toast {
-  position: fixed; left: 50%; z-index: 40;
+  position: fixed; left: 50%; z-index: 47;   /* above the first-steps dialog */
   bottom: calc(var(--tab-h) + var(--safe-b) + 16px);
   transform: translate(-50%, 20px); opacity: 0; pointer-events: none;
   background: var(--ink); color: var(--bg);
@@ -1246,3 +1246,31 @@ ol.md-steps { margin: 4px 0 0; padding-inline-start: 1.3em; }
 .devs .dev-n { font-weight: 600; color: var(--ink); }
 .devs .hint { margin: 0; flex: 1 1 auto; }
 .devs .btn.text { min-height: 44px; }
+
+/* ---------------------------------------------------------------- first steps */
+.auth-install { display: none; flex-direction: column; gap: 12px; }
+.auth.install .auth-install { display: flex; }
+.auth.install .auth-card > :not(.auth-ico):not(h1):not(.auth-install) { display: none; }
+.auth .auth-install ol.md-steps { text-align: start; }
+.empty-btn { max-width: 320px; margin-top: 20px; }
+.onb {
+  position: fixed; inset: 0; z-index: 46; display: flex; justify-content: center; align-items: flex-start;
+  background: var(--bg); overflow-y: auto; overscroll-behavior: contain;
+  padding: calc(env(safe-area-inset-top) + 12px) 16px calc(var(--safe-b) + 24px);
+}
+.onb[hidden] { display: none; }
+.onb-card { width: 100%; max-width: 480px; display: flex; flex-direction: column; gap: 12px; margin: auto 0; }
+.onb-top { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
+.onb-top .btn.text { width: auto; min-height: 44px; padding: 0 4px; }
+.onb-dots { display: flex; gap: 6px; }
+.onb-dots i { width: 8px; height: 8px; border-radius: 4px; background: var(--surface-3); transition: width .2s; }
+.onb-dots i.done { background: color-mix(in srgb, var(--primary) 40%, var(--surface-3)); }
+.onb-dots i.on { width: 22px; background: var(--primary); }
+.onb h2 { margin: 4px 0 0; font-size: 1.5rem; font-weight: 800; }
+.onb-card > .hint { margin: 0; font-size: .9375rem; }
+.onb-body .card { margin: 0; }
+.onb-body .card > .card-t, .onb-body #mdCard > .card-t + .hint { display: none; }
+.onb-body:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .onb-dots i { transition: none; } }
+.onb-foot { position: sticky; bottom: calc(-24px - var(--safe-b)); padding: 12px 0 calc(24px + var(--safe-b));
+  margin-bottom: calc(-24px - var(--safe-b)); background: linear-gradient(transparent, var(--bg) 12px); }

@@ -32,7 +32,7 @@
  * sw.js without touching the working tree.
  */
 'use strict';
-const { chromium } = require('playwright');
+const { chromium, devices } = require('playwright');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -237,6 +237,49 @@ async function signUpFlow(browser, base) {
   await page.waitForFunction(() => !document.documentElement.classList.contains('signed-out'), null, { timeout: 15000 });
   await synced(page);
   ok(true, 'a new account is signed in at once, with no confirmation email');
+
+  // First steps: the real settings cards, one at a time, each skippable.
+  await page.waitForSelector('#onb:not([hidden])', { timeout: 10000 });
+  ok(/ברוך הבא/.test(await page.textContent('#onbT')), 'a new account gets the first steps');
+  await shot(page, 'onb-1-hello');
+  await page.click('#onbFoot button');
+  ok(await page.isVisible('#onb #mdCard #mdIn-td') && await page.isVisible('#onb #mdIn-fh'), 'step 1: connect market data (the settings card itself)');
+  await shot(page, 'onb-2-md');
+  await page.click('#onbFoot button');
+  // (This headless browser answers "blocked" to every site, so the card says that.)
+  ok(await page.isVisible('#onb #pushCard #pushBox .badge') &&
+     /הפעל התראות|חסום/.test(await page.textContent('#onb #pushBox')), 'step 2: notifications (the settings card itself)');
+  await shot(page, 'onb-3-push');
+  await page.click('#onbFoot button');
+  await page.fill('#onb #s-acct', '30000');
+  await page.fill('#onb #s-pct', '0.5');
+  ok(/\$150/.test(await page.evaluate(() => { document.activeElement.blur(); return document.querySelector('#riskHint').textContent; })),
+    'step 3: risk, with the amount per trade');
+  await shot(page, 'onb-4-risk');
+  await page.click('#onbFoot button');
+  ok(/הכל מוכן/.test(await page.textContent('#onbT')) && /הוסף מניה ראשונה/.test(await page.textContent('#onbFoot')), 'last: "add a first stock"');
+  await shot(page, 'onb-5-done');
+  await page.click('#onbFoot button');
+  ok(await page.isHidden('#onb') && await page.evaluate(() => TAB === 'chart' && document.activeElement.id === 'q'),
+    'it closes on the search box, ready to type a symbol');
+  ok(await page.evaluate(() => JSON.stringify(store.get(K.risk))) === JSON.stringify({ acct: 30000, pct: 0.5 }), 'the risk typed in step 3 is saved');
+  const order = await page.evaluate(() => [...document.querySelectorAll('#p-settings > .card')].map(c => c.id || c.querySelector('.card-t').textContent.trim().split(' ')[0]));
+  ok(order.join() === 'חשבון,mdCard,pushCard,riskCard,ערכת', 'the cards are back in settings, in order: ' + order.join(', '));
+  await page.waitForFunction(() => SB.auth.getUser().then(r => r.data.user.user_metadata.onboarded === true), null, { timeout: 10000, polling: 1000 });
+  ok(true, 'the account is marked, so the first steps are not offered again');
+  await page.evaluate(() => { document.activeElement.blur(); });
+  ok(await page.isVisible('#chartEmpty button:has-text("הוסף מניה ראשונה")'), 'the empty watchlist offers one action: "הוסף מניה ראשונה"');
+  await shot(page, 'empty-watchlist');
+  await page.reload();
+  await page.waitForSelector('.tab[data-tab="chart"]');
+  await synced(page);
+  await page.waitForTimeout(1500);
+  ok(await page.isHidden('#onb'), 'not offered again after a reload');
+  // Skipping all of it leaves everything where it was.
+  await page.evaluate(() => startOnboarding());
+  await page.click('#onbFoot button');
+  await page.click('#onbSkip');
+  ok(await page.isHidden('#onb') && await page.evaluate(() => !!document.querySelector('#p-settings > #mdCard')), '"דלג על הכל" closes it and puts the card back');
   await tab(page, 'settings');
   ok((await page.textContent('#acctBox')).includes(email), 'settings shows the new account');
 
@@ -246,6 +289,24 @@ async function signUpFlow(browser, base) {
   await page.waitForSelector('#auth', { state: 'visible' });
   ok(true, 'the new account deleted itself through settings');
   noErrors(errs, 'sign-up');
+  await ctx.close();
+}
+
+/* An iPhone in Safari: install first, or go on in the browser. */
+async function installGuide(browser, base) {
+  const ctx = await browser.newContext({ ...devices['iPhone 13'], locale: 'he-IL' });
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  await page.goto(base);
+  await page.waitForSelector('#auth', { state: 'visible' });
+  ok(await page.isVisible('#authInstall') && await page.isHidden('#authEmail'), 'iPhone in Safari: the install guide comes before the sign-in');
+  await shot(page, 'install-guide');
+  await page.click('#authInstall button');
+  ok(await page.isHidden('#authInstall') && await page.isVisible('#authEmail'), '"המשך בדפדפן" shows the sign-in');
+  await page.reload();
+  await page.waitForSelector('#auth', { state: 'visible' });
+  ok(await page.isVisible('#authEmail'), 'and remembers the choice');
+  noErrors(errs, 'install guide');
   await ctx.close();
 }
 
@@ -290,6 +351,15 @@ async function screens(browser, base, storageState) {
           await shot(page, `${label.replace(/\//g, '-')}-${t}`);
         }
         ok(/swingplus-test-a/.test(await page.textContent('#acctBox')), `${label}: settings shows the account`);
+        if (data) {
+          await page.evaluate(() => startOnboarding());
+          for (let i = 0; i < 5; i++) {
+            await shot(page, `${label.replace(/\//g, '-')}-onb-${i + 1}`);
+            if (i < 4) await page.click('#onbFoot button');
+          }
+          await page.click('#onbFoot button');
+          ok(await page.isHidden('#onb'), `${label}: first steps open and close`);
+        }
         noErrors(errs, label);
         await ctx.close();
       }
@@ -910,9 +980,10 @@ async function workerPush(_browser, base, storageState) {
       await signIn(page, USERS.a);
       const storageState = await ctx.storageState();
       await ctx.close();
-      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens })[name](browser, base, storageState); }
+      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens, signUpFlow, installGuide })[name](browser, base, storageState); }
     } else {
     console.log('Sign-in screen'); await signInScreen(browser, base);
+    await installGuide(browser, base);
     await signUpFlow(browser, base);
 
     // One sign-in for the screens, side-by-side and update checks: the auth

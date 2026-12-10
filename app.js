@@ -23,7 +23,7 @@ const K = {
   // agreed with the server.
   auth: 'mu_auth', uid: 'mu_uid', sbase: 'mu_sbase',
   // Market data: the person's keys, the Twelve Data budget, and small caches.
-  mdkeys: 'mu_mdkeys', tdb: 'mu_tdb', er: 'mu_er', logos: 'mu_logos', push: 'mu_push',
+  mdkeys: 'mu_mdkeys', tdb: 'mu_tdb', er: 'mu_er', logos: 'mu_logos', push: 'mu_push', onb: 'mu_onb', browser: 'mu_browser',
   mas: 'mu_mas', draws: 'mu_draws'
 };
 
@@ -3138,11 +3138,14 @@ function mountReview(t) {
 }
 
 /* ========================================================== settings tab */
-function renderSettings() {
+function fillRisk() {
   const c = store.get(K.risk, {}) || {};
   $('#s-acct').value = c.acct || '';
   $('#s-pct').value = c.pct || '';
   paintRiskHint();
+}
+function renderSettings() {
+  fillRisk();
   const th = store.get(K.theme, 'auto');
   document.querySelectorAll('#themeSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === th));
   renderAccount();
@@ -3191,8 +3194,8 @@ function applyTheme() {
 }
 
 /* ======================================================= account
-   Email and password only. Accounts are created by the administrator in the
-   Supabase dashboard; there is no sign-up here. The session lives in
+   Email and password. Anyone with the link can make an account (see
+   authMode below); the database caps how many. The session lives in
    localStorage under mu_auth and refreshes itself. */
 const SB_URL = 'https://lrbphpdpsfmhqstihhyv.supabase.co';
 const SB_KEY = 'sb_publishable_AAPSYZ-KaTR9WyG7MR3qDg_W1wLX251';   // public by design; RLS guards the data
@@ -3230,7 +3233,14 @@ function authError(e) {
 function showAuth() {
   USER = null;
   document.documentElement.classList.add('signed-out');
+  // An iPhone in Safari: install first, or the sign-in stays in Safari
+  // (the home-screen app keeps its own storage) and alerts cannot come.
+  $('#auth').classList.toggle('install', IS_IOS && !standalone() && !store.get(K.browser, false));
   paintSync();
+}
+function browserAnyway() {
+  store.set(K.browser, true);
+  $('#auth').classList.remove('install');
 }
 
 /* The sign-in form doubles as sign-up: anyone with the link can make an
@@ -3294,6 +3304,12 @@ function onSignedIn(user) {
   syncState();
   pullMarketKeys();
   syncPush();
+  // The stored session can be older than the mark, so the server decides.
+  if (!onboarded(user)) {
+    SB.auth.getUser().then(({ data }) => {
+      if (USER && data && data.user && !onboarded(data.user)) startOnboarding();
+    }).catch(() => {});
+  }
 }
 
 /* The server holds the person's market-data keys (encrypted), so a new
@@ -3320,7 +3336,7 @@ function marketDataChanged() {
   Object.keys(CANDLES).forEach(s => delete CANDLES[s]);
   Object.keys(WL_TRY).forEach(s => delete WL_TRY[s]);
   QUOTE_AT = 0;
-  if ($('#p-settings').classList.contains('on')) renderMd();
+  if ($('#p-settings').classList.contains('on') || ONB) renderMd();
   if (CUR.sym && !$('#chartBox').hidden) openSymbol(CUR.sym, { stay: true });
   else renderWatchlist();
   loadQuotes(true);
@@ -3330,7 +3346,7 @@ function marketDataChanged() {
    the chart range and the RSI toggle. */
 function clearLocal() {
   [K.setups, K.trades, K.alerts, K.lines, K.draws, K.watchlist, K.recent, K.mas, K.risk, K.sbase, K.uid,
-   K.mdkeys, K.tdb, K.er, K.logos, K.push]
+   K.mdkeys, K.tdb, K.er, K.logos, K.push, K.onb]
     .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
   IDB.drop();
 }
@@ -3966,7 +3982,7 @@ function renderPush(force) {
         return `<li><span class="dev-n">${esc(d.ua || 'מכשיר')}</span>${st}<span class="hint">${when}</span>
           <button class="btn text" onclick="pushForget(this, ${+d.id})">הסר</button></li>`;
       }).join('')}</ul></div>` : '';
-  const fh = mdKeys().fh ? '' : '<p class="hint">ההתראות נבדקות בשרת עם מפתח ה-Finnhub שלך. חבר אותו ב"נתוני שוק" למעלה.</p>';
+  const fh = mdKeys().fh ? '' : '<p class="hint">ההתראות נבדקות בשרת עם מפתח ה-Finnhub שלך. חבר אותו בכרטיס "נתוני שוק".</p>';
   box.innerHTML = `<div class="md-row">${main}${msg}</div>${list}${fh}`;
 }
 
@@ -3989,6 +4005,79 @@ async function takeOpening() {
     const { url, at } = await r.json();
     if (Date.now() - at < 5 * 60e3) openFromLink(url);
   } catch (e) {}
+}
+
+/* ======================================================= first steps
+   After sign-up: three skippable steps (market data, notifications, risk).
+   Each is the real settings card, moved into the dialog for the moment and
+   put back after, so there is one copy of every control. Finished or
+   skipped, it is marked on the account (user_metadata.onboarded) and not
+   offered again, on this device or another. */
+const ONB_STEPS = [
+  { t: 'ברוך הבא לסווינג פלוס', s: 'שלושה צעדים קצרים ואתה מוכן: נתוני שוק, התראות וניהול סיכון. אפשר לדלג על כל צעד ולחזור אליו אחר כך בהגדרות.' },
+  { card: 'mdCard', t: 'חבר נתוני שוק', s: 'גרפים ומחירים מגיעים משני מפתחות אישיים וחינמיים. בלי מפתח אפשר לתעד עסקאות, אבל לא לראות גרפים.' },
+  { card: 'pushCard', t: 'הפעל התראות', s: 'התראה לטלפון כשמניה מגיעה לכניסה, לסטופ או ליעד, גם כשהאפליקציה סגורה. אחרי ההפעלה שלח התראת בדיקה.' },
+  { card: 'riskCard', t: 'ניהול סיכון', s: 'גודל התיק והסיכון לכל עסקה. מהם מחושבת הכמות בכל סטאפ.' },
+  { t: 'הכל מוכן', s: 'התחל מהמניה הראשונה שאתה עוקב אחריה.' }
+];
+let ONB = null;   // {i, ph, el} while the dialog is open
+
+const onboarded = user => !!(user && user.user_metadata && user.user_metadata.onboarded) || !!store.get(K.onb, false);
+
+function startOnboarding() {
+  if (ONB) return;
+  ONB = { i: 0, ph: null, el: null };
+  $('#onb').hidden = false;
+  renderOnb();
+}
+function onbPutBack() {
+  if (ONB && ONB.ph) { ONB.ph.replaceWith(ONB.el); ONB.ph = ONB.el = null; }
+}
+function renderOnb() {
+  onbPutBack();
+  const st = ONB_STEPS[ONB.i], last = ONB.i === ONB_STEPS.length - 1;
+  $('#onbT').textContent = st.t;
+  $('#onbS').textContent = st.s;
+  $('#onbDots').innerHTML = ONB_STEPS.map((_, i) => `<i class="${i === ONB.i ? 'on' : i < ONB.i ? 'done' : ''}"></i>`).join('');
+  $('#onbSkip').style.visibility = last ? 'hidden' : '';
+  const body = $('#onbBody');
+  body.innerHTML = '';
+  if (st.card) {
+    const el = $('#' + st.card);
+    ONB.ph = document.createComment('onb');
+    el.before(ONB.ph);
+    ONB.el = el;
+    body.append(el);
+    if (st.card === 'mdCard') renderMd(true);
+    if (st.card === 'pushCard') renderPush(true);
+    if (st.card === 'riskCard') fillRisk();
+  }
+  $('#onbFoot').innerHTML = `<button class="btn" type="button" onclick="${last ? 'finishOnboarding(true)' : 'onbNext()'}">${
+    ONB.i === 0 ? 'בוא נתחיל' : last ? 'הוסף מניה ראשונה' : 'המשך'}</button>`;
+  $('#onb').scrollTop = 0;
+}
+function onbNext() {
+  if (!ONB) return;
+  if (document.activeElement) document.activeElement.blur();   // a typed risk value saves on change
+  ONB.i = Math.min(ONB.i + 1, ONB_STEPS.length - 1);
+  renderOnb();
+}
+function finishOnboarding(addStock) {
+  if (!ONB) return;
+  if (document.activeElement) document.activeElement.blur();
+  onbPutBack();
+  ONB = null;
+  $('#onb').hidden = true;
+  store.set(K.onb, true);
+  if (USER && SB) SB.auth.updateUser({ data: { onboarded: true } }).catch(() => {});
+  if (addStock) addFirst();
+  else if (TAB === 'settings') renderSettings();
+}
+/* The empty watchlist's one action, and the last step's. */
+function addFirst() {
+  goTab('chart');
+  if (!WIDE.matches) backToList();
+  $('#q').focus();
 }
 
 function registerServiceWorker() {
@@ -4053,6 +4142,7 @@ function boot() {
   const wide = () => { if (WIDE.matches && !CUR.sym && WATCHLIST.length) openSymbol(WATCHLIST[0], { stay: true }); };
   WIDE.addEventListener('change', wide);
   wide();
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && ONB) finishOnboarding(); });
   document.addEventListener('keydown', e => {   // "/" jumps to the symbol search, as on most sites
     if (e.key !== '/' || e.metaKey || e.ctrlKey || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
     e.preventDefault();

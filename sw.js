@@ -9,7 +9,7 @@
  * receives, and a VERSION bumped on every build is a prompt shown for a
  * deploy that changed nothing.
  */
-const VERSION = "d1aba7b4ad";
+const VERSION = "4ca3d330fa";
 /* The prefix is this app's own. GitHub Pages serves every project of the
    account from one origin, and Cache Storage belongs to the origin, not to
    the worker's scope: the personal app next door sees these caches and this

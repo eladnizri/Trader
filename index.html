@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=15da0a2aba">
+<link rel="stylesheet" href="style.css?v=27e7356278">
 <script>
   // Before first paint, so a forced theme never flashes the other one.
   try {
@@ -88,13 +88,9 @@
         <div class="empty-art" aria-hidden="true">
           <svg viewBox="0 0 120 60"><path d="M4 50 L22 34 L36 40 L56 18 L72 28 L92 10 L116 22"/></svg>
         </div>
-        <p class="empty-t">הוסף מניות לרשימה</p>
-        <p class="empty-s">הקלד סימבול למעלה. המניה תישמר ברשימה ואפשר לפתוח ממנה את הגרף והסטאפ.</p>
-        <div class="chips" aria-label="דוגמאות">
-          <button class="chip" onclick="openSymbol('SPY')">SPY</button>
-          <button class="chip" onclick="openSymbol('QQQ')">QQQ</button>
-          <button class="chip" onclick="openSymbol('NVDA')">NVDA</button>
-        </div>
+        <p class="empty-t">רשימת המעקב ריקה</p>
+        <p class="empty-s">מניה שתוסיף תישמר כאן, ומכאן פותחים את הגרף, הסטאפ וההתראות שלה.</p>
+        <button class="btn empty-btn" type="button" onclick="addFirst()">הוסף מניה ראשונה</button>
       </div>
     </div>
 
@@ -185,6 +181,23 @@
     <header class="top"><h1 id="h-settings">הגדרות</h1></header>
 
     <div class="card">
+      <h2 class="card-t">חשבון <span class="badge" id="syncBadge"></span></h2>
+      <div id="acctBox"></div>
+    </div>
+
+    <div class="card" id="mdCard">
+      <h2 class="card-t">נתוני שוק</h2>
+      <p class="hint">גרפים ומחירים מגיעים משני מפתחות אישיים וחינמיים. כל אחד מחבר את שלו, והמפתחות נשמרים מוצפנים בחשבון.</p>
+      <div id="mdBox"></div>
+    </div>
+
+    <div class="card" id="pushCard">
+      <h2 class="card-t">התראות</h2>
+      <div id="pushBox"></div>
+      <p class="hint">התראות כניסה, סטופ ויעד נוצרות לבד מהסטאפים והעסקאות. התראות ידניות מוסיפים מהגרף עם כפתור "התראה".</p>
+    </div>
+
+    <div class="card" id="riskCard">
       <h2 class="card-t">ניהול סיכון</h2>
       <div class="frow">
         <label class="fld"><span>גודל תיק $</span>
@@ -200,23 +213,6 @@
       <div class="seg wide" id="themeSeg" role="group" aria-label="ערכת צבעים">
         <button data-v="auto">לפי המכשיר</button><button data-v="dark">כהה</button><button data-v="light">בהיר</button>
       </div>
-    </div>
-
-    <div class="card">
-      <h2 class="card-t">חשבון <span class="badge" id="syncBadge"></span></h2>
-      <div id="acctBox"></div>
-    </div>
-
-    <div class="card" id="mdCard">
-      <h2 class="card-t">נתוני שוק</h2>
-      <p class="hint">גרפים ומחירים מגיעים משני מפתחות אישיים וחינמיים. כל אחד מחבר את שלו, והמפתחות נשמרים מוצפנים בחשבון.</p>
-      <div id="mdBox"></div>
-    </div>
-
-    <div class="card">
-      <h2 class="card-t">התראות</h2>
-      <div id="pushBox"></div>
-      <p class="hint">התראות כניסה, סטופ ויעד נוצרות לבד מהסטאפים והעסקאות. התראות ידניות מוסיפים מהגרף עם כפתור "התראה".</p>
     </div>
 
     <p class="about" id="about"></p>
@@ -255,6 +251,15 @@
   <form class="auth-card" onsubmit="signIn(event)" novalidate>
     <img class="auth-ico" src="icons/icon-192.png" alt="">
     <h1 id="auth-h">סווינג פלוס</h1>
+    <div class="auth-install" id="authInstall">
+      <p class="hint">באייפון סווינג פלוס עובדת כאפליקציה במסך הבית. רק משם מגיעות התראות, והכניסה נשמרת.</p>
+      <ol class="hint md-steps">
+        <li>בספארי, הקש על <span dir="ltr">⋯</span> או על כפתור השיתוף, ואז על "שתף".</li>
+        <li>בחר "הוסף למסך הבית", השאר את "פתח כאפליקציית רשת" מסומן, והקש "הוסף".</li>
+        <li>פתח את סווינג פלוס מהאייקון החדש והיכנס שם.</li>
+      </ol>
+      <button class="btn text" type="button" onclick="browserAnyway()">המשך בדפדפן</button>
+    </div>
     <p class="hint" id="authHint">כניסה עם המייל והסיסמה שלך.</p>
     <label class="fld"><span>מייל</span>
       <input id="authEmail" type="email" autocomplete="username" inputmode="email" autocapitalize="off"
@@ -267,6 +272,19 @@
     <button class="btn text auth-switch" id="authSwitch" type="button" onclick="authMode()">אין לך חשבון? יצירת חשבון</button>
     <p class="hint auth-foot" id="authFoot">שכחת סיסמה? מנהל האפליקציה יכול לאפס אותה.</p>
   </form>
+</div>
+
+<div class="onb" id="onb" hidden role="dialog" aria-modal="true" aria-labelledby="onbT">
+  <div class="onb-card">
+    <div class="onb-top">
+      <div class="onb-dots" id="onbDots" aria-hidden="true"></div>
+      <button class="btn text" type="button" id="onbSkip" onclick="finishOnboarding()">דלג על הכל</button>
+    </div>
+    <h2 id="onbT"></h2>
+    <p class="hint" id="onbS"></p>
+    <div class="onb-body" id="onbBody"></div>
+    <div class="onb-foot" id="onbFoot"></div>
+  </div>
 </div>
 
 <div class="modal-update" id="update-modal" hidden role="dialog" aria-modal="true" aria-labelledby="update-h">
@@ -282,6 +300,6 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <!-- The shared trading logic is a module; app.js is deferred so it runs after it. -->
 <script type="module" src="shared/logic.js?v=175921b5cb"></script>
-<script defer src="app.js?v=b192955c76"></script>
+<script defer src="app.js?v=ef4faf17aa"></script>
 </body>
 </html>
