@@ -977,6 +977,63 @@ async function workerPush(_browser, base, storageState) {
   await browser.close();
 }
 
+/* Sideways swipes between tabs, as a finger makes them (DevTools touch
+   events), and the places where a sideways drag means something else. */
+async function tabSwipe(browser, base, storageState) {
+  const ctx = await browser.newContext({ viewport: PHONE, storageState, hasTouch: true, isMobile: true, locale: 'he-IL' });
+  await ctx.addInitScript(withMarketData, BARS);
+  const page = await ctx.newPage();
+  const errs = watchErrors(page);
+  await page.goto(base);
+  await page.waitForSelector('.tab[data-tab="chart"]');
+  await synced(page);
+  const cdp = await ctx.newCDPSession(page);
+  const swipe = async (x0, y, dx, ms = 250, steps = 10) => {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x0, y }] });
+    for (let i = 1; i <= steps; i++) {
+      if (ms) await page.waitForTimeout(ms / steps);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x0 + dx * i / steps, y: y + i }] });
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(450);
+  };
+  const tabNow = () => page.evaluate(() => TAB);
+  await page.evaluate(() => goTab('active'));
+  await page.waitForTimeout(300);
+  await swipe(100, 400, 220);
+  ok(await tabNow() === 'review', 'swipe right: the next tab (סטאפים → תחקור)');
+  await shot(page, 'swipe-review');
+  await swipe(300, 400, -220);
+  ok(await tabNow() === 'active', 'swipe left: the tab before (תחקור → סטאפים)');
+  await swipe(150, 400, 50, 400);
+  ok(await tabNow() === 'active', 'a short, slow drag springs back');
+  ok(await page.evaluate(() => { const p = document.querySelector('.page.on'); return !p.style.transform && !p.style.opacity; }),
+    'and leaves the page where it was');
+  await swipe(150, 400, 70, 0, 4);
+  ok(await tabNow() === 'review', 'a quick flick is enough');
+  await page.evaluate(() => goTab('settings'));
+  await page.waitForTimeout(300);
+  await swipe(100, 400, 220);
+  ok(await tabNow() === 'settings', 'nothing past the last tab');
+  // The chart pans sideways: a swipe on it stays on the chart.
+  await page.evaluate(() => goTab('chart'));
+  await page.fill('#q', 'nvda');
+  await page.press('#q', 'Enter');
+  await page.waitForSelector('#chart canvas');
+  const box = await page.$eval('#chartWrap', e => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+  await swipe(box.x + 60, box.y + box.h / 2, 220);
+  ok(await tabNow() === 'chart', 'a swipe on the chart pans it and stays on the chart');
+  // The watchlist rows swipe to show "remove", not to change tab.
+  await page.evaluate(() => backToList());
+  await page.waitForSelector('#watchlistCards .wl-row');
+  const row = await page.$eval('#watchlistCards .wl-row', e => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2 }; });
+  await swipe(row.x + 40, row.y, 120);
+  ok(await tabNow() === 'chart' && await page.evaluate(() => !!document.querySelector('.wl-row.open')),
+    'a swipe on a watchlist row opens its "remove", the tab stays');
+  noErrors(errs, 'tab swipe');
+  await ctx.close();
+}
+
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const origin = 'http://localhost:' + server.address().port;
@@ -991,7 +1048,7 @@ async function workerPush(_browser, base, storageState) {
       await signIn(page, USERS.a);
       const storageState = await ctx.storageState();
       await ctx.close();
-      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens, signUpFlow, installGuide, marketDataErrors })[name](browser, base, storageState); }
+      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens, signUpFlow, installGuide, marketDataErrors, tabSwipe })[name](browser, base, storageState); }
     } else {
     console.log('Sign-in screen'); await signInScreen(browser, base);
     await installGuide(browser, base);
@@ -1021,6 +1078,7 @@ async function workerPush(_browser, base, storageState) {
     console.log('Market data'); await marketDataErrors(browser, base, storageState);
     if (LIVE) await marketDataLive(browser, base, storageState);
     else console.log('  - live providers: skipped (no --live)');
+    console.log('Swipe between tabs'); await tabSwipe(browser, base, storageState);
     console.log('Notifications'); await notifications(browser, base, storageState);
     console.log('Service worker push'); await workerPush(browser, base, storageState);
     }

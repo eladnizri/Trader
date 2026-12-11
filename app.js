@@ -3755,6 +3755,81 @@ function initPullRefresh() {
   document.addEventListener('touchcancel', end, { passive: true });
 }
 
+/* ---- swipe between tabs. A sideways swipe on a page moves to the tab next
+   to it in the tab bar, which reads right to left: the finger moving right
+   brings the next tab (it sits to the left), moving left the one before.
+   The page follows the finger, and moves on past a third of the width or on
+   a quick flick; otherwise it springs back. Not where a sideways drag already
+   means something: the chart (it pans), the watchlist rows (swipe to
+   remove), fields, anything that scrolls sideways, and the screen edges in
+   the browser (its own back swipe). */
+const tabBeside = dx => TAB_ORDER[TAB_ORDER.indexOf(TAB) + (dx > 0 ? 1 : -1)] || null;
+function swipeBlocked(target, pg) {
+  if (target.closest('input, textarea, select, #chartWrap, #watchlistCards, .sugg')) return true;
+  for (let el = target; el && el !== pg; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 2 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+  }
+  return false;
+}
+function initTabSwipe() {
+  let S = null;
+  const paint = (pg, x) => {
+    pg.style.transform = x ? `translateX(${x}px)` : '';
+    pg.style.opacity = x ? String(1 - Math.min(Math.abs(x) / pg.offsetWidth, 1) * .5) : '';
+  };
+  document.addEventListener('touchstart', e => {
+    S = null;
+    if (e.touches.length !== 1 || ONB) return;
+    const pg = e.target.closest('.page.on');
+    if (!pg || swipeBlocked(e.target, pg)) return;
+    const t = e.touches[0];
+    if (!standalone() && (t.clientX < 20 || t.clientX > innerWidth - 20)) return;
+    S = { pg, x0: t.clientX, y0: t.clientY, dx: 0, axis: null, pts: [] };
+  }, { passive: true });
+  document.addEventListener('touchmove', e => {
+    if (!S || S.axis === 'y') return;
+    const t = e.touches[0], dx = t.clientX - S.x0, dy = t.clientY - S.y0;
+    if (!S.axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      S.axis = Math.abs(dx) > Math.abs(dy) * 1.3 ? 'x' : 'y';
+      if (S.axis === 'y') return;
+      S.pg.classList.remove('slide-fwd', 'slide-back');
+      S.pg.style.transition = 'none';
+      S.pg.style.animation = 'none';
+    }
+    if (e.cancelable) e.preventDefault();
+    S.dx = dx;
+    S.pts.push([dx, Date.now()]);
+    if (S.pts.length > 6) S.pts.shift();
+    paint(S.pg, tabBeside(dx) ? dx : dx * .25);   // past the first or last tab it only gives a little
+  }, { passive: false });
+  const end = () => {
+    if (!S) return;
+    const { pg, axis, dx, pts } = S;
+    S = null;
+    if (axis !== 'x') return;
+    NO_CLICK = Date.now() + 350;
+    const w = pg.offsetWidth, next = tabBeside(dx);
+    // The speed of the last few moves, in the swipe's own direction: a flick.
+    const [x1, t1] = pts[0] || [0, 0], v = (dx - x1) / Math.max(16, Date.now() - t1);
+    const flick = Math.abs(dx) > 40 && v * Math.sign(dx) > .4;
+    pg.style.transition = 'transform .18s ease-out, opacity .18s ease-out';
+    if (next && (Math.abs(dx) > w / 3 || flick)) {
+      paint(pg, Math.sign(dx) * w);
+      setTimeout(() => {
+        goTab(next);
+        pg.style.transition = pg.style.animation = '';
+        paint(pg, 0);
+      }, 150);
+    } else {
+      paint(pg, 0);
+      setTimeout(() => { pg.style.transition = pg.style.animation = ''; }, 200);
+    }
+  };
+  document.addEventListener('touchend', end, { passive: true });
+  document.addEventListener('touchcancel', end, { passive: true });
+}
+
 async function refreshAll() {
   REFRESHING = true;
   const t0 = Date.now();
@@ -4131,6 +4206,7 @@ function boot() {
   initWatchlist();
   initSearch();
   initPullRefresh();
+  initTabSwipe();
   initSheet();
   renderWatchlist();
   document.addEventListener('scroll', topbarSoon, { capture: true, passive: true });
