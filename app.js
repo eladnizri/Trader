@@ -482,24 +482,28 @@ const MD_INFO = {
                '2. המפתח מופיע מיד בלוח הבקרה (Dashboard), תחת <b>API Key</b>.<br>3. מדביקים כאן ולוחצים "חבר".' }
 };
 let MD_EDIT = null;              // a connected provider whose key is being replaced
-let TD_USAGE = null;             // {used, day, at} from Twelve Data itself
 
-function tdUsed() {
-  const b = tdBudget();
-  return Math.max(b.used, TD_USAGE && TD_USAGE.day === b.day ? TD_USAGE.used : 0);
-}
+/* This device counts what it spends (tdBudget). Twelve Data's own count
+   also has the other devices and the alert server, but asking for it costs
+   a credit too, so it is asked when Settings shows the line and at most once
+   every six hours, kept across launches; the larger of the two is shown. */
+const TD_ASK_EVERY = 6 * 3600e3;
+const tdUsed = () => tdBudget().used;
 const tdUsageLine = () => `נוצלו היום ${ltr(String(tdUsed()))} מתוך ${ltr(String(TD_DAY))} קרדיטים`;
-
-/* Twelve Data's own count includes the other devices; asking costs a
-   credit, so at most every ten minutes and only with Settings open. */
+function foldTdUsage(daily) {
+  const b = tdBudget();
+  b.asked = Date.now();
+  if (daily > b.used) b.used = daily;
+  store.set(K.tdb, b);
+}
 async function refreshTdUsage() {
-  if (TD_USAGE && Date.now() - TD_USAGE.at < 10 * 60e3) return;
-  TD_USAGE = Object.assign(TD_USAGE || { used: 0 }, { at: Date.now() });
+  const b = tdBudget();
+  if (b.asked && Date.now() - b.asked < TD_ASK_EVERY) return;
+  b.asked = Date.now();
+  store.set(K.tdb, b);
   const j = await tdGet('api_usage', {}, 1, false).catch(() => null);
   if (!j || j.daily_usage == null) return;
-  const b = tdBudget();
-  TD_USAGE = { used: j.daily_usage, day: b.day, at: Date.now() };
-  if (j.daily_usage > b.used) { b.used = j.daily_usage; store.set(K.tdb, b); }
+  foldTdUsage(j.daily_usage);
   const el = $('#tdUse');
   if (el) el.innerHTML = tdUsageLine();
 }
@@ -539,7 +543,7 @@ async function mdCheck(p, key) {
       b.used += 1; b.recent.push(Date.now()); store.set(K.tdb, b);
       if (j && j.status === 'error') return j.code === 429 ? 'יותר מדי בקשות בדקה האחרונה. נסה שוב בעוד דקה.' : 'המפתח לא תקין. בדוק שהעתקת את כולו.';
       if (!j || !j.plan_daily_limit) return 'המפתח לא תקין. בדוק שהעתקת את כולו.';
-      TD_USAGE = { used: j.daily_usage || 0, day: b.day, at: Date.now() };
+      foldTdUsage(j.daily_usage || 0);
       return null;
     }
     const j = await getJson(FH_API + '/quote?symbol=AAPL&token=' + encodeURIComponent(key), 12000);

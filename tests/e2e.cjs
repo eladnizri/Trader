@@ -624,9 +624,11 @@ async function removeKeys(page) {
 /* Twelve Data and Finnhub answered by the test: a bad key and a spent quota. */
 async function marketDataErrors(browser, base, storageState) {
   const ctx = await browser.newContext({ viewport: PHONE, locale: 'he-IL', storageState });
+  let usageAsks = 0;
   await ctx.route('https://api.twelvedata.com/**', route => {
     const u = new URL(route.request().url());
     const key = u.searchParams.get('apikey');
+    if (key !== 'bad-key-0000' && u.pathname === '/api_usage') usageAsks++;
     const body = key === 'bad-key-0000'
       ? { code: 401, message: 'apikey parameter is incorrect', status: 'error' }
       : u.pathname === '/api_usage' ? { daily_usage: 795, plan_daily_limit: 800, plan_category: 'basic' }
@@ -660,6 +662,15 @@ async function marketDataErrors(browser, base, storageState) {
   await page.waitForFunction(() => /מכסה היומית/.test(document.querySelector('#chartMsg').textContent), null, { timeout: 15000 });
   ok(true, 'a spent quota: "הגעת למכסה היומית של Twelve Data"');
   await shot(page, 'md-quota');
+  // Asking Twelve Data for the usage costs a credit: not on every visit.
+  for (let i = 0; i < 2; i++) { await tab(page, 'settings'); await page.waitForTimeout(300); await tab(page, 'chart'); }
+  await page.reload();
+  await synced(page);
+  await tab(page, 'settings');
+  await page.waitForTimeout(1000);
+  const shown = +((await page.textContent('#tdUse')).match(/\d+/) || [0])[0];
+  ok(usageAsks === 1 && shown >= 795,
+    `the usage is asked once (at connect), not on each visit or launch (asked ${usageAsks}, shows ${shown})`);
   await removeKeys(page);
   noErrors(errs.filter(e => !/status of 401/.test(e)), 'market-data errors');
   await ctx.close();
@@ -980,7 +991,7 @@ async function workerPush(_browser, base, storageState) {
       await signIn(page, USERS.a);
       const storageState = await ctx.storageState();
       await ctx.close();
-      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens, signUpFlow, installGuide })[name](browser, base, storageState); }
+      for (const name of ONLY.split(',')) { console.log(name); await ({ notifications, workerPush, screens, signUpFlow, installGuide, marketDataErrors })[name](browser, base, storageState); }
     } else {
     console.log('Sign-in screen'); await signInScreen(browser, base);
     await installGuide(browser, base);
