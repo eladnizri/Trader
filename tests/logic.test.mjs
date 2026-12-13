@@ -94,7 +94,9 @@ P.runs.forEach(r => {
     : got.map((g, i) => g === want[i] ? '' : 'want ' + JSON.stringify(want[i]) + '\n      got  ' + JSON.stringify(g)).filter(Boolean)[0];
   ok(!diff, r.name + ': ' + want.length + ' notification(s), word for word', diff);
   memory = SL.remember(memory, res.notes, res.drop);
-  const keys = Object.keys(memory).sort();
+  // fires|, seen| and obs| are this engine's own (the daily cap and touches);
+  // the old engine had none, so they are left out of the comparison.
+  const keys = Object.keys(memory).filter(k => !/^(fires|seen|obs)\|/.test(k)).sort();
   const wantKeys = r.keys.map(normKey).sort();
   ok(JSON.stringify(keys) === JSON.stringify(wantKeys), r.name + ': the same memory afterwards',
     'want ' + wantKeys.join(', ') + '\n      got  ' + keys.join(', '));
@@ -113,6 +115,94 @@ ok(counts[0] > 0 && counts[1] === 0, 'simulated: the first run sends ' + counts[
   const mem = SL.remember({}, kept, first.drop);
   const again = SL.checkUser({ state: r.state, memory: mem, prices: r.prices, pcts: r.pcts, calendar: r.calendar, bars, now: Date.parse(r.now) + 15 * 60e3 });
   ok(again.notes.length === 1 && again.notes[0].tag === first.notes[0].tag, 'an undelivered notification is tried again, and only it');
+}
+
+/* ---- touches, the daily cap, bundling, watchlist reports ------------------ */
+section('touches between runs, and no flood');
+{
+  // Monday 2026-12-14, New York 11:00, 11:15 ... (18:00 in Israel: no daily report)
+  const t = m => Date.parse('2026-12-14T16:00:00Z') + m * 60e3;
+  const st = { alerts: [{ id: 1, s: 'NVDA', p: 126, d: 'below' }] };
+  const run = (mem, m, price, l, h, extra = {}) => SL.checkUser({ state: extra.state || st, memory: mem, prices: { NVDA: price, ...(extra.prices || {}) },
+    ranges: { NVDA: { l, h }, ...(extra.ranges || {}) }, calendar: extra.calendar || {}, now: t(m) });
+  const step = (mem, res, deliver = true) => SL.remember(mem, deliver ? res.notes : [], res.drop, res.keep);
+
+  // First sight: the low of 125 was made before the line existed. Silent.
+  let mem = {};
+  let r = run(mem, 0, 127, 125, 128);
+  ok(r.notes.length === 0, 'a line drawn after a dip is not told about the dip');
+  mem = step(mem, r);
+  ok(mem['seen|NVDA|below|126'] && mem['obs|NVDA'].lo === 125, 'the run remembers the line and the day\'s low it saw');
+  // Next run: price back above, no new low. Silent.
+  r = run(mem, 15, 127.2, 125, 128);
+  ok(r.notes.length === 0, 'no new low since the last run: nothing');
+  mem = step(mem, r);
+  // A new low of 124.5 made between runs, price back at 126.8: a touch.
+  r = run(mem, 30, 126.8, 124.5, 128);
+  ok(r.notes.length === 1 && /נגעה ב־\$126 \(שפל היום \$124\.50\)/.test(r.notes[0].body) && /כעת \$126\.80/.test(r.notes[0].body),
+    'a new low past the line between runs: "נגעה" with the day\'s low', r.notes.map(n => n.body).join(' | '));
+  // Not delivered: found again next run (the low it saw is kept with the note).
+  const undelivered = step(mem, r, false);
+  const retry = run(undelivered, 45, 126.9, 124.5, 128);
+  ok(retry.notes.length === 1, 'a touch that could not be delivered is found again');
+  mem = step(mem, r);
+  // Same low again, and lower too, while still fired: silent until re-armed.
+  r = run(mem, 45, 126.5, 124, 128);
+  ok(r.notes.length === 0, 'once it spoke, a lower low says nothing until the price is 1% back');
+  mem = step(mem, r);
+  // Back above 126 * 1.01 = 127.26: re-armed. The old low does not speak again.
+  r = run(mem, 60, 127.5, 124, 128);
+  mem = step(mem, r);
+  r = run(mem, 75, 127.4, 124, 128);
+  ok(r.notes.length === 0 && !('NVDA|below|126' in mem), 're-armed, and the morning\'s low does not speak again');
+  mem = step(mem, r);
+  // A crossing now: the second of the day.
+  r = run(mem, 90, 125.9, 124, 128);
+  ok(r.notes.length === 1 && /ירדה מתחת/.test(r.notes[0].body), 'a crossing still speaks as before');
+  mem = step(mem, r);
+  ok(mem['fires|NVDA|below|126|2026-12-14'] === 2, 'the day\'s count is 2');
+  // Re-armed and crossed once more: the third of the day is held back.
+  mem = step(mem, run(mem, 105, 127.5, 124, 128));
+  r = run(mem, 120, 125.5, 124, 128);
+  ok(r.notes.length === 0, 'at most ' + SL.MAX_FIRES_PER_DAY + ' a day per line');
+  // The next session: the count starts again, and a line watched since
+  // yesterday counts the whole new day (a dip at the open).
+  mem = step(mem, r);
+  const tomorrow = m => Date.parse('2026-12-15T16:00:00Z') + m * 60e3;
+  const nd = SL.checkUser({ state: st, memory: mem, prices: { NVDA: 127.6 }, ranges: { NVDA: { l: 127.1, h: 128 } }, now: tomorrow(0) });
+  ok(nd.drop.includes('fires|NVDA|below|126|2026-12-14'), 'yesterday\'s count is forgotten');
+  mem = step(mem, nd);
+  const dip = SL.checkUser({ state: st, memory: mem, prices: { NVDA: 127.4 }, ranges: { NVDA: { l: 125.7, h: 128 } }, now: tomorrow(15) });
+  ok(dip.notes.length === 1 && /שפל היום \$125\.70/.test(dip.notes[0].body), 'a dip between runs the next day speaks');
+  // Deleting the line forgets everything about it.
+  const gone = SL.checkUser({ state: { alerts: [] }, memory: mem, prices: {}, ranges: {}, now: tomorrow(30) });
+  ok(['seen|NVDA|below|126', 'obs|NVDA'].every(k => gone.drop.includes(k)), 'a deleted line leaves nothing behind');
+
+  // Many at once (a gap at the open): one notification.
+  const many = { alerts: ['AAA', 'BBB', 'CCC', 'DDD'].map((s, i) => ({ id: i, s, p: 10, d: 'below' })) };
+  const prices = { AAA: 9, BBB: 9.5, CCC: 9.9, DDD: 11 };
+  const b = SL.checkUser({ state: many, memory: {}, prices, now: t(0) });
+  ok(b.notes.length === 1 && b.notes[0].title === '3 התראות מחיר' && b.notes[0].body.split('\n').length === 3 && b.notes[0].url === './',
+    SL.BUNDLE_AT + ' or more at once arrive as one notification', b.notes.map(n => n.title).join(' | '));
+  const bm = SL.remember({}, b.notes, b.drop, b.keep);
+  ok(['AAA', 'BBB', 'CCC'].every(s => (s + '|below|10') in bm) && !('DDD|below|10' in bm), 'and each of them is remembered');
+  const two = SL.checkUser({ state: many, memory: {}, prices: { AAA: 9, BBB: 9.5, CCC: 11, DDD: 11 }, now: t(0) });
+  ok(two.notes.length === 2 && two.notes.every(n => /^\.\/\?s=/.test(n.url)), 'two at once still come one by one, each opening its chart');
+
+  // Watchlist reports: one each, or together.
+  const wl = { watchlist: ['AAPL', 'msft', 'NVDA'], alerts: [{ id: 1, s: 'NVDA', p: 100, d: 'below' }] };
+  const cal = { AAPL: { d: '2026-12-15', t: 'post' }, MSFT: { d: '2026-12-16' }, NVDA: { d: '2026-12-16' } };
+  const w = SL.checkUser({ state: wl, memory: {}, prices: { NVDA: 120 }, calendar: cal, now: t(0) });
+  const titles = w.notes.map(n => n.title);
+  ok(titles.includes('דוחות ברשימת המעקב') && titles.includes('NVDA מדווחת בעוד 2 ימים') && w.notes.length === 2,
+    'watchlist reports arrive together; a stock with a line keeps its own', titles.join(' | '));
+  const wb = w.notes.find(n => n.title === 'דוחות ברשימת המעקב').body;
+  ok(/AAPL מדווחת מחר \(אחרי הנעילה\)/.test(wb) && /MSFT מדווחת בעוד 2 ימים/.test(wb), 'with when, for each');
+  const wm = SL.remember({}, w.notes, w.drop, w.keep);
+  const w2 = SL.checkUser({ state: wl, memory: wm, prices: { NVDA: 120 }, calendar: cal, now: t(15) });
+  ok(w2.notes.length === 0, 'and once only');
+  const one = SL.checkUser({ state: { watchlist: ['AAPL'] }, memory: {}, prices: {}, calendar: { AAPL: cal.AAPL }, now: t(0) });
+  ok(one.notes.length === 1 && /ברשימת המעקב שלך/.test(one.notes[0].body) && one.notes[0].url === './?s=AAPL', 'a single one opens its chart');
 }
 
 /* ---- reading the synced state -------------------------------------------- */

@@ -76,19 +76,26 @@ async function runUser(uid: string, keys: { finnhub?: string; twelvedata?: strin
     // prices: every watched symbol plus SPY and QQQ, six at a time
     const syms = SL.symbolsOf(state);
     const prices: Record<string, number> = {}, pcts: Record<string, number> = {}, prev: Record<string, number | null> = {};
+    const ranges: Record<string, { h: number; l: number }> = {};
     await inBatches(syms, 6, async (s) => {
       try {
         const q = await fh.quote(s);
-        if (q) { prices[s] = q.p; prev[s] = q.pc; if (q.dp != null) pcts[s] = q.dp; }
+        if (q) {
+          prices[s] = q.p; prev[s] = q.pc;
+          if (q.dp != null) pcts[s] = q.dp;
+          if (q.h && q.l) ranges[s] = { h: q.h, l: q.l };
+        }
       } catch (e) {
         if (e instanceof MarketError && e.code === "badkey") throw e;
       }
     });
 
-    // earnings within two days, asked at most once a day per symbol (shared cache)
+    // earnings within two days, asked at most once a day per symbol (shared cache):
+    // what has a line or is held, and the first 30 of the watchlist
     const today = SL.etParts(now).day;
     const to = SL.addDays(today, SL.EARNINGS_WINDOW);
-    const watched = [...new Set(SL.alertsOf(state).map((a: any) => a.s).concat(SL.positionsOf(state).map((p: any) => p.s)))] as string[];
+    const watched = [...new Set(SL.alertsOf(state).map((a: any) => a.s)
+      .concat(SL.positionsOf(state).map((p: any) => p.s), SL.watchlistOf(state).slice(0, 30)))] as string[];
     const erCache = await cacheGet("earnings", watched);
     const calendar: Record<string, unknown> = {};
     await inBatches(watched, 6, async (s) => {
@@ -124,7 +131,7 @@ async function runUser(uid: string, keys: { finnhub?: string; twelvedata?: strin
       }
     }
 
-    const res = SL.checkUser({ state, memory, prices, pcts, calendar, bars, now });
+    const res = SL.checkUser({ state, memory, prices, pcts, calendar, bars, ranges, now });
     out.notes = res.notes;
     if (opt.dry) return out;
 
@@ -132,7 +139,7 @@ async function runUser(uid: string, keys: { finnhub?: string; twelvedata?: strin
     for (const n of res.notes) {
       if (await deliver(uid, n)) { delivered.push(n); out.sent++; } else out.failed++;
     }
-    const next = SL.remember(memory, delivered, res.drop);
+    const next = SL.remember(memory, delivered, res.drop, res.keep);
     if (res.drop.length) await db.from("alert_state").delete().eq("user_id", uid).in("key", res.drop);
     const changed = Object.keys(next).filter((k) => JSON.stringify(next[k]) !== JSON.stringify(memory[k]));
     if (changed.length) {

@@ -39,11 +39,13 @@ export function finnhub(key, count) {
       const j = await call('stock/market-status', { exchange: 'US' });
       return !!(j && j.isOpen && (!j.session || j.session === 'regular'));
     },
-    /* {p, pc, dp}, or null for a symbol Finnhub does not know. */
+    /* {p, pc, dp, h, l}, or null for a symbol Finnhub does not know. h and l
+       are the session's high and low so far (null when Finnhub has none). */
     async quote(sym) {
       const j = await call('quote', { symbol: sym });
       if (!j || !(j.c > 0)) return null;
-      return { p: j.c, pc: j.pc > 0 ? j.pc : null, dp: typeof j.dp === 'number' && isFinite(j.dp) ? j.dp : null };
+      return { p: j.c, pc: j.pc > 0 ? j.pc : null, dp: typeof j.dp === 'number' && isFinite(j.dp) ? j.dp : null,
+               h: j.h > 0 ? j.h : null, l: j.l > 0 ? j.l : null };
     },
     /* The soonest report from `from` to `to`, as {d, eps?, t?}, or null. */
     async earnings(sym, from, to) {

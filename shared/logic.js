@@ -175,6 +175,12 @@ export function alertsOf(state) {
   return out;
 }
 
+/* The watchlist's symbols, as the app keeps them. */
+export function watchlistOf(state) {
+  return [...new Set(list(state && state.watchlist).map(x => String(x || '').trim().toUpperCase())
+    .filter(x => /^[A-Z][A-Z0-9.\-]{0,9}$/.test(x)))];
+}
+
 /* Open trades, as much of each as the report and the advice need. */
 export function positionsOf(state) {
   return openOf(state).map(t => {
@@ -192,11 +198,34 @@ export function positionsOf(state) {
 export const REARM_PCT = 1;   // how far back past the line before it can fire again
 export const REPORT_HOUR = 17;   // Israel time
 export const EARNINGS_WINDOW = 2;   // days out; 0, 1 and 2 all count as coming up
+export const MAX_FIRES_PER_DAY = 2;   // one price line notifies at most this often a day
+export const BUNDLE_AT = 3;   // this many price alerts in one run arrive as one notification
 
 export const fired = (a, p) => a.d === 'above' ? p >= a.p : p <= a.p;
 export function rearmed(a, p) {
   const m = a.p * REARM_PCT / 100;
   return a.d === 'above' ? p < a.p - m : p > a.p + m;
+}
+
+/* A touch between two runs: the line was crossed and the price came back
+   before the run looked. Seen from the day's high or low, and only from a
+   NEW extreme since the last run looked (memory obs|SYM), so a low made
+   earlier never speaks again. The line must have been watched at that last
+   run (seen|key): a line drawn after a dip is not told about the dip. A line
+   watched since a session before today counts the whole of today. Returns
+   the extreme that touched, or null. */
+function touched(a, range, mem, key, today) {
+  const seen = mem['seen|' + key];
+  if (!seen || !range) return null;
+  const ext = a.d === 'above' ? range.h : range.l;
+  if (!(ext > 0)) return null;
+  const o = mem['obs|' + a.s];
+  let base;
+  if (o && o.d === today) base = a.d === 'above' ? o.hi : o.lo;
+  else if (seen.d < today) base = null;
+  else return null;
+  if (a.d === 'above') return ext >= a.p && (base == null || ext > base) ? ext : null;
+  return ext <= a.p && (base == null || ext < base) ? ext : null;
 }
 
 export function earningsWhen(d, today) {
@@ -251,43 +280,91 @@ export function symbolsOf(state) {
  *   prices     {SYM: price}; pcts {SYM: day change %}
  *   calendar   {SYM: {d, eps?, t?}} reports within EARNINGS_WINDOW days
  *   bars       {SYM: daily bars} for held symbols, completed sessions only
+ *   ranges     {SYM: {h, l}} the day's high and low so far, for touches
  *   now        a timestamp; today is its New York date
  *
- * Returns {notes, drop}. Each note carries `set`: the memory to record once
- * it was delivered, so one that failed is tried again on the next run.
- * `drop` is memory to forget whatever happens (re-armed and stale keys). */
-export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bars = {}, now = Date.now() }) {
+ * Returns {notes, drop, keep}. Each note carries `set`: the memory to record
+ * once it was delivered, so one that failed is tried again on the next run.
+ * `drop` is memory to forget whatever happens (re-armed and stale keys);
+ * `keep` is memory to record whatever happens (what this run looked at).
+ *
+ * Against a flood: a line speaks once, then not again until the price is
+ * back 1% on the other side (as before); at most MAX_FIRES_PER_DAY times a
+ * day; a touch only from a new high or low since the last run; and
+ * BUNDLE_AT or more price alerts in one run arrive as one notification. */
+export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bars = {}, ranges = {}, now = Date.now() }) {
   const mem = memory || {};
   const today = etParts(now).day;
   const at = new Date(now).toISOString().slice(0, 19) + '+00:00';
   const alerts = alertsOf(state);
   const positions = positionsOf(state);
   const held = new Set(positions.map(p => p.s));
-  const notes = [], drop = [];
+  const notes = [], drop = [], keep = {};
+  ranges = ranges || {};
 
   /* price alerts */
+  const alertNotes = [];
   alerts.forEach(a => {
     const key = alertKey(a);
     const price = prices[a.s];
     if (price == null) return;
+    const range = ranges[a.s];
+    if (range && !(('seen|' + key) in mem)) keep['seen|' + key] = { d: today };
     if (key in mem) {
       if (rearmed(a, price)) drop.push(key);
       return;
     }
-    if (!fired(a, price)) return;
-    const word = a.d === 'above' ? 'עלתה מעל' : 'ירדה מתחת ל־';
-    notes.push({
+    const crossed = fired(a, price);
+    const ext = crossed ? null : touched(a, range, mem, key, today);
+    if (!crossed && ext == null) return;
+    const fk = 'fires|' + key + '|' + today;
+    const times = +mem[fk] || 0;
+    if (times >= MAX_FIRES_PER_DAY) return;
+    const line = crossed
+      ? a.s + ' ' + (a.d === 'above' ? 'עלתה מעל' : 'ירדה מתחת ל־') + ' $' + g6(a.p)
+      : a.s + ' נגעה ב־$' + g6(a.p) + ' (' + (a.d === 'above' ? 'שיא' : 'שפל') + ' היום $' + fmt2(ext) + ')';
+    alertNotes.push({
       kind: 'alert', s: a.s, tag: key, url: './?s=' + a.s,
       title: a.m ? a.s + ' · ' + a.m : a.s + ' ' + g6(a.p) + '$',
-      body: a.s + ' ' + word + ' $' + g6(a.p) + '\nכעת $' + fmt2(price),
-      set: { [key]: { fired: at, price } }
+      body: line + '\nכעת $' + fmt2(price),
+      line: line + ' · כעת $' + fmt2(price),
+      touch: !crossed,
+      set: { [key]: { fired: at, price }, [fk]: times + 1 }
     });
   });
+  /* The day's high and low as this run saw them, for the next run's touches.
+     Only for symbols with a line on them. Kept with a touch it found, so a
+     touch that could not be delivered is found again. */
+  const lined = new Set(alerts.map(a => a.s));
+  Object.keys(ranges).sort().forEach(sym => {
+    const r = ranges[sym];
+    if (!lined.has(sym) || !(r && r.h > 0 && r.l > 0)) return;
+    const o = mem['obs|' + sym];
+    const same = o && o.d === today;
+    const obs = { d: today, lo: same ? Math.min(o.lo, r.l) : r.l, hi: same ? Math.max(o.hi, r.h) : r.h };
+    const mine = alertNotes.filter(n => n.touch && n.s === sym);
+    if (mine.length) mine.forEach(n => { n.set['obs|' + sym] = obs; });
+    else keep['obs|' + sym] = obs;
+  });
+  if (alertNotes.length >= BUNDLE_AT) {
+    notes.push({
+      kind: 'alerts', s: '', tag: 'alerts|' + at, url: './',
+      title: alertNotes.length + ' התראות מחיר',
+      body: alertNotes.map(n => n.line).join('\n'),
+      set: Object.assign({}, ...alertNotes.map(n => n.set))
+    });
+  } else {
+    alertNotes.forEach(n => { delete n.line; delete n.touch; notes.push(n); });
+  }
 
-  /* earnings coming up, for anything alerted on or held. Keyed by the report
-     date, so it speaks once per report; a held position gets one more on the
-     eve (or the day itself), while there is still a session to act in. */
-  const mine = new Set(alerts.map(a => a.s).concat([...held]));
+  /* earnings coming up, for anything alerted on, held or on the watchlist.
+     Keyed by the report date, so it speaks once per report; a held position
+     gets one more on the eve (or the day itself), while there is still a
+     session to act in. Watchlist-only reports in one run arrive together. */
+  const alerted = new Set(alerts.map(a => a.s));
+  const listed = new Set(watchlistOf(state));
+  const mine = new Set([...alerted, ...held, ...listed]);
+  const wlNotes = [];
   Object.keys(calendar).sort((x, y) => (calendar[x].d || '').localeCompare(calendar[y].d || '') || x.localeCompare(y))
     .forEach(sym => {
       const er = calendar[sym];
@@ -305,6 +382,16 @@ export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bar
       const advice = positions.filter(p => p.s === sym).map(p => earningsAdvice(p, prices[sym])).filter(Boolean).join('\n');
       const set = { [key]: { fired: at, d: er.d } };
       if (out <= 1) set['earnings|' + sym + '|eve|' + er.d] = { fired: at, d: er.d };
+      if (!held.has(sym) && !alerted.has(sym)) {
+        wlNotes.push({
+          kind: 'earnings', s: sym, tag: key, url: './?s=' + sym,
+          title: sym + ' מדווחת ' + when,
+          body: sym + ' מדווחת רבעון ' + when + session + '\nברשימת המעקב שלך' + eps,
+          line: sym + ' מדווחת ' + when + session,
+          set
+        });
+        return;
+      }
       notes.push({
         kind: 'earnings', s: sym, tag: key, url: './?s=' + sym,
         title: sym + ' מדווחת ' + when,
@@ -313,6 +400,15 @@ export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bar
         set
       });
     });
+
+  if (wlNotes.length > 1) {
+    notes.push({
+      kind: 'earnings', s: '', tag: 'earnings-wl|' + today, url: './',
+      title: 'דוחות ברשימת המעקב',
+      body: wlNotes.map(n => n.line).join('\n'),
+      set: Object.assign({}, ...wlNotes.map(n => n.set))
+    });
+  } else wlNotes.forEach(n => { delete n.line; notes.push(n); });
 
   /* a higher stop to trail to, per open trade. Speaks again only once the
      suggestion has climbed half an ATR past the last one it made. */
@@ -352,6 +448,9 @@ export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bar
   const cutoff = addDays(today, -7);
   Object.keys(mem).forEach(key => {
     if (drop.includes(key)) return;
+    if (key.startsWith('seen|')) { if (!live.has(key.slice(5))) drop.push(key); return; }
+    if (key.startsWith('obs|')) { if (!lined.has(key.slice(4))) drop.push(key); return; }
+    if (key.startsWith('fires|')) { if (key.slice(key.lastIndexOf('|') + 1) < today) drop.push(key); return; }
     if (key.startsWith('trail|')) { if (!ids.has(key.slice(6))) drop.push(key); return; }
     if (DATED.some(d => key.startsWith(d))) {
       if (key.slice(key.lastIndexOf('|') + 1) < cutoff) drop.push(key);
@@ -359,13 +458,15 @@ export function checkUser({ state, memory, prices, pcts = {}, calendar = {}, bar
     }
     if (key.includes('|') && !live.has(key)) drop.push(key);
   });
-  return { notes, drop };
+  return { notes, drop, keep };
 }
 
-/* The memory after a run: what was dropped forgotten, what was delivered kept. */
-export function remember(memory, delivered, drop) {
+/* The memory after a run: what was dropped forgotten, what the run looked at
+   and what was delivered kept. */
+export function remember(memory, delivered, drop, keep) {
   const m = { ...(memory || {}) };
   (drop || []).forEach(k => { delete m[k]; });
+  Object.assign(m, keep || {});
   (delivered || []).forEach(n => Object.assign(m, n.set));
   return m;
 }
@@ -375,7 +476,7 @@ if (typeof document !== 'undefined') {
   globalThis.SL = {
     r2, money, etParts, ilParts, addDays, daysBetween, lastSession, sessionHours,
     atr, pivots, firstIdx, riskPS, trailFor, TRAIL_TEXT, earningsAdvice,
-    alertKey, alertsOf, positionsOf, symbolsOf, fired, rearmed, earningsWhen, reportText,
+    alertKey, alertsOf, positionsOf, watchlistOf, symbolsOf, fired, rearmed, earningsWhen, reportText,
     checkUser, remember
   };
 }
